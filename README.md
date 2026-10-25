@@ -1,1 +1,82 @@
 # SoloS3
+
+Path-style S3 server. Object bytes live on SeaweedFS volume servers. Object records live in Postgres. The SeaweedFS filer is not used.
+
+PutObject is the operation this server implements.
+
+## Architecture
+
+```text
+PUT /bucket/key
+        │
+        ▼
+SoloS3
+  SigV4, headers, checksums
+        │
+        ├─ Postgres: the object row (key, size, ETag, metadata, chunk list)
+        │
+        └─ SeaweedFS master :9333  ──assign file id──▶  volume server :8080
+```
+
+A volume server stores needles addressed by a file id such as `3,01637037d6`. It does not know buckets or keys. The master reserves the file id and names the volume server that should receive the bytes. Replication is a property of that assignment (`000`, `001`, …), not a copy loop in SoloS3.
+
+PutObject is all or nothing:
+
+1. The bucket row must already exist. A missing bucket is `NoSuchBucket`. PutObject does not create buckets.
+2. `If-Match` / `If-None-Match: *` are checked before any byte is written. A failure here is `412 PreconditionFailed`.
+3. The body is read in chunks (8 MiB by default, 5 GiB maximum). Each chunk is `POST /dir/assign?collection=<bucket>` and then `PUT` to the volume server. The file id is recorded as pending before the upload.
+4. The ETag is the hex MD5 of the whole body. `Content-MD5` and `x-amz-checksum-sha256` are checked against the bytes just stored. A mismatch deletes the new needles and does not change the object row (`400 BadDigest`).
+5. One Postgres transaction replaces the object row and its chunk list. The previous file ids are marked garbage in that same transaction. The `200` response, with a quoted ETag, is sent only after that commit.
+6. A sweeper deletes pending needles older than 24 hours and any garbage the volume delete did not finish. A crash cannot publish a partial object, because clients only see a key that has a committed row.
+
+An unconditional overwrite stores new needles, commits the new row, then tombstones the old needles. Two overlapping unconditional puts: the last transaction to commit is the object. A precondition that passes the initial check and fails inside the commit is `409 ConditionalRequestConflict`.
+
+Addressing is path-style: `PUT /photos/hello.txt`. The AWS sample uses `PUT /hello.txt` with `Host: photos.s3.amazonaws.com`. That is the same operation. This server does not serve virtual-hosted bucket DNS.
+
+## What PutObject accepts
+
+Stored and returned on success: body, `Content-Type` (default `application/octet-stream`), `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Cache-Control`, `Expires`, `x-amz-meta-*`, `x-amz-tagging`, `x-amz-website-redirect-location`. Storage class `STANDARD` only. ACLs `private` and `bucket-owner-full-control` are accepted and ignored; any other ACL is `AccessControlListNotSupported`.
+
+Integrity: `Content-MD5`, `x-amz-checksum-md5`, `x-amz-checksum-sha256`, and `x-amz-content-sha256` as either `UNSIGNED-PAYLOAD` or the hex SHA256 of the raw body. Signature Version 4, header or presigned query.
+
+Refused, so the server does not pretend to honor them: server-side encryption, Object Lock, append (`x-amz-write-offset-bytes`), aws-chunked streaming bodies, checksums other than MD5 and SHA256, and every S3 operation other than PutObject.
+
+A bucket is one SeaweedFS collection. Deleting that collection comes with DeleteBucket, which is not implemented yet.
+
+## Run
+
+```bash
+docker compose up --build
+```
+
+The volume server must advertise an address SoloS3 can reach. In Compose that is `-ip=volume`. Set `WEED_USE_PUBLIC_URL=true` when the master’s `publicUrl` is the reachable one instead.
+
+Create the bucket row, then put an object with the AWS CLI. Checksum calculation and payload signing have to be turned off because aws-chunked and CRC32 are not implemented:
+
+```bash
+docker compose exec postgres psql -U solo -d solo -c "INSERT INTO buckets (name) VALUES ('photos') ON CONFLICT DO NOTHING"
+
+export AWS_ACCESS_KEY_ID=solo AWS_SECRET_ACCESS_KEY=soloseekret AWS_DEFAULT_REGION=us-east-1
+export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+aws configure set default.s3.addressing_style path
+aws configure set default.s3.payload_signing_enabled false
+aws s3api put-object --endpoint-url http://127.0.0.1:9000 --bucket photos --key hello.txt --body hello.txt
+```
+
+`GET /_solo/healthz` checks Postgres and the master. Bucket names cannot contain `_`, so this path is not a bucket.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LISTEN` | `:9000` | HTTP listen address |
+| `DATABASE_URL` | required | Postgres URL |
+| `WEED_MASTER` | required | Master URL, for example `http://localhost:9333` |
+| `ACCESS_KEY` / `SECRET_KEY` | required | SigV4 credential |
+| `REGION` | `us-east-1` | Only credential scope accepted |
+| `CHUNK_BYTES` | `8388608` | Bytes per volume needle |
+| `REPLICATION` | `000` | Passed to `/dir/assign` |
+| `WEED_USE_PUBLIC_URL` | `false` | Use `publicUrl` from the master |
+| `OWNER_ID` | empty | If set, `x-amz-expected-bucket-owner` must match |
+
+When SeaweedFS volume JWT security is on, the write token from `/dir/assign` is sent on the upload. The default token lives for about 10 seconds, so one chunk must finish uploading inside that window.

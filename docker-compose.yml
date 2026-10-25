@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: solo
+      POSTGRES_PASSWORD: solo
+      POSTGRES_DB: solo
+    ports:
+      - "5432:5432"
+
+  master:
+    image: chrislusf/seaweedfs:latest
+    command: ["master", "-ip=master", "-port=9333"]
+    ports:
+      - "9333:9333"
+
+  volume:
+    image: chrislusf/seaweedfs:latest
+    command: ["volume", "-mserver=master:9333", "-ip=volume", "-port=8080", "-dir=/data"]
+    depends_on:
+      - master
+
+  solos3:
+    build: .
+    environment:
+      LISTEN: ":9000"
+      DATABASE_URL: postgres://solo:solo@postgres:5432/solo?sslmode=disable
+      WEED_MASTER: http://master:9333
+      ACCESS_KEY: solo
+      SECRET_KEY: soloseekret
+      REGION: us-east-1
+      REPLICATION: "000"
+    ports:
+      - "9000:9000"
+    depends_on:
+      - postgres
+      - volume
