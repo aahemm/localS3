@@ -23,7 +23,12 @@ import (
 
 func testHandler(t *testing.T) (*httptest.Server, *weed.Fake, *meta.Store) {
 	t.Helper()
-	db, err := meta.Open(context.Background(), testutil.DSN(t, "solos3_http"))
+	return startServer(t, "solos3_http", "us-east-1")
+}
+
+func startServer(t *testing.T, dbName, region string) (*httptest.Server, *weed.Fake, *meta.Store) {
+	t.Helper()
+	db, err := meta.Open(context.Background(), testutil.DSN(t, dbName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +41,7 @@ func testHandler(t *testing.T) (*httptest.Server, *weed.Fake, *meta.Store) {
 	h := &Handler{
 		Objects: &objects.Service{Meta: db, Weed: weed.New(fake.Master.URL, "000", false), ChunkSize: 8},
 		Keys:    sigv4.Keys{"solo": "soloseekret"},
-		Region:  "us-east-1",
+		Region:  region,
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)

@@ -19,6 +19,7 @@ var migrationFS embed.FS
 var (
 	ErrNotFound     = errors.New("object not found")
 	ErrNoSuchBucket = errors.New("bucket not found")
+	ErrBucketExists = errors.New("bucket exists")
 	ErrCondition    = errors.New("precondition failed")
 	errRetry        = errors.New("retry commit")
 )
@@ -122,7 +123,7 @@ func (s *Store) CreateBucket(ctx context.Context, name string) error {
 	if err != nil {
 		var pe *pgconn.PgError
 		if errors.As(err, &pe) && pe.Code == "23505" {
-			return nil
+			return ErrBucketExists
 		}
 		return err
 	}

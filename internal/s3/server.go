@@ -13,7 +13,7 @@ import (
 	"github.com/aahemm/SoloS3/internal/sigv4"
 )
 
-// Handler serves path-style S3. PutObject is the only object operation.
+// Handler serves path-style S3. CreateBucket and PutObject are implemented.
 type Handler struct {
 	Objects *objects.Service
 	Keys    sigv4.Keys
@@ -39,8 +39,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, requestID, resource, fail(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist."))
 		return
 	}
-	if r.Method != http.MethodPut || key == "" {
-		writeError(w, requestID, resource, fail(http.StatusNotImplemented, "NotImplemented", "This server currently implements PutObject only."))
+	if r.Method != http.MethodPut {
+		writeError(w, requestID, resource, fail(http.StatusNotImplemented, "NotImplemented", "This server currently implements CreateBucket and PutObject."))
+		return
+	}
+	if key == "" {
+		h.createBucket(w, r, bucket, requestID)
 		return
 	}
 	h.putObject(w, r, bucket, key, requestID)

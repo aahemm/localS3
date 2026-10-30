@@ -52,7 +52,7 @@ func (h *Handler) parsePut(r *http.Request, bucket, key string) (objects.Input, 
 	if len(key) > 1024 {
 		return objects.Input{}, fail(http.StatusBadRequest, "KeyTooLongError", "Your key is too long.")
 	}
-	if err := rejectExtraQuery(r); err != nil {
+	if err := rejectExtraQuery(r, "PutObject subresources are not implemented."); err != nil {
 		return objects.Input{}, err
 	}
 	if err := rejectUnsupported(r); err != nil {
@@ -117,11 +117,16 @@ func (h *Handler) parsePut(r *http.Request, bucket, key string) (objects.Input, 
 	}, nil
 }
 
-func rejectExtraQuery(r *http.Request) *apiError {
+// rejectExtraQuery refuses S3 subresources. x-amz-* stays because presigned
+// URLs put the signature there. x-id is the operation name the AWS SDK appends
+// (for example ?x-id=PutObject) and is not a subresource.
+func rejectExtraQuery(r *http.Request, message string) *apiError {
 	for key := range r.URL.Query() {
-		if !strings.HasPrefix(strings.ToLower(key), "x-amz-") {
-			return fail(http.StatusNotImplemented, "NotImplemented", "PutObject subresources are not implemented.")
+		lower := strings.ToLower(key)
+		if strings.HasPrefix(lower, "x-amz-") || lower == "x-id" {
+			continue
 		}
+		return fail(http.StatusNotImplemented, "NotImplemented", message)
 	}
 	return nil
 }

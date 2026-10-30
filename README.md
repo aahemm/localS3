@@ -2,7 +2,7 @@
 
 Path-style S3 server. Object bytes live on SeaweedFS volume servers. Object records live in Postgres. The SeaweedFS filer is not used.
 
-PutObject is the operation this server implements.
+CreateBucket and PutObject are the operations this server implements.
 
 ## Architecture
 
@@ -22,7 +22,7 @@ A volume server stores needles addressed by a file id such as `3,01637037d6`. It
 
 PutObject is all or nothing:
 
-1. The bucket row must already exist. A missing bucket is `NoSuchBucket`. PutObject does not create buckets.
+1. The bucket must already exist. Create it with `CreateBucket` (`PUT /bucket`). A missing bucket is `NoSuchBucket`.
 2. `If-Match` / `If-None-Match: *` are checked before any byte is written. A failure here is `412 PreconditionFailed`.
 3. The body is read in chunks (8 MiB by default, 5 GiB maximum). Each chunk is `POST /dir/assign?collection=<bucket>` and then `PUT` to the volume server. The file id is recorded as pending before the upload.
 4. The ETag is the hex MD5 of the whole body. `Content-MD5` and `x-amz-checksum-sha256` are checked against the bytes just stored. A mismatch deletes the new needles and does not change the object row (`400 BadDigest`).
@@ -39,9 +39,9 @@ Stored and returned on success: body, `Content-Type` (default `application/octet
 
 Integrity: `Content-MD5`, `x-amz-checksum-md5`, `x-amz-checksum-sha256`, and `x-amz-content-sha256` as either `UNSIGNED-PAYLOAD` or the hex SHA256 of the raw body. Signature Version 4, header or presigned query.
 
-Refused, so the server does not pretend to honor them: server-side encryption, Object Lock, append (`x-amz-write-offset-bytes`), aws-chunked streaming bodies, checksums other than MD5 and SHA256, and every S3 operation other than PutObject.
+Refused, so the server does not pretend to honor them: server-side encryption, Object Lock, append (`x-amz-write-offset-bytes`), aws-chunked streaming bodies, checksums other than MD5 and SHA256, and every S3 operation other than CreateBucket and PutObject.
 
-A bucket is one SeaweedFS collection. Deleting that collection comes with DeleteBucket, which is not implemented yet.
+`CreateBucket` accepts an empty body, or a `CreateBucketConfiguration` whose `LocationConstraint` matches the server region. `us-east-1` is not sent as a constraint. A second create of a bucket you already own is `409 BucketAlreadyOwnedByYou`. A bucket is one SeaweedFS collection. Deleting that collection comes with DeleteBucket, which is not implemented yet.
 
 ## Run
 
@@ -51,19 +51,20 @@ docker compose up --build
 
 The volume server must advertise an address SoloS3 can reach. In Compose that is `-ip=volume`. Set `WEED_USE_PUBLIC_URL=true` when the master’s `publicUrl` is the reachable one instead.
 
-Create the bucket row, then put an object with the AWS CLI. Checksum calculation and payload signing have to be turned off because aws-chunked and CRC32 are not implemented:
+Create a bucket and put an object with the AWS CLI. Checksum calculation and payload signing have to be turned off because aws-chunked and CRC32 are not implemented:
 
 ```bash
-docker compose exec postgres psql -U solo -d solo -c "INSERT INTO buckets (name) VALUES ('photos') ON CONFLICT DO NOTHING"
-
 export AWS_ACCESS_KEY_ID=solo AWS_SECRET_ACCESS_KEY=soloseekret AWS_DEFAULT_REGION=us-east-1
 export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
 aws configure set default.s3.addressing_style path
 aws configure set default.s3.payload_signing_enabled false
+aws s3api create-bucket --endpoint-url http://127.0.0.1:9000 --bucket photos
 aws s3api put-object --endpoint-url http://127.0.0.1:9000 --bucket photos --key hello.txt --body hello.txt
 ```
 
 `GET /_solo/healthz` checks Postgres and the master. Bucket names cannot contain `_`, so this path is not a bucket.
+
+`internal/s3/e2e_aws_test.go` runs the same two calls through the AWS SDK for Go: path-style addressing, and request checksums only when the operation requires them. The SDK appends `?x-id=PutObject`. That parameter is ignored.
 
 ## Configuration
 
