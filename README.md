@@ -68,16 +68,4 @@ aws s3api put-object --endpoint-url http://127.0.0.1:9000 --bucket photos --key 
 
 ## Configuration
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `LISTEN` | `:9000` | HTTP listen address |
-| `DATABASE_URL` | required | Postgres URL |
-| `WEED_MASTER` | required | Master URL, for example `http://localhost:9333` |
-| `ACCESS_KEY` / `SECRET_KEY` | required | SigV4 credential |
-| `REGION` | `us-east-1` | Only credential scope accepted |
-| `CHUNK_BYTES` | `8388608` | Bytes per volume needle |
-| `REPLICATION` | `000` | Passed to `/dir/assign` |
-| `WEED_USE_PUBLIC_URL` | `false` | Use `publicUrl` from the master |
-| `OWNER_ID` | empty | If set, `x-amz-expected-bucket-owner` must match |
-
-When SeaweedFS volume JWT security is on, the write token from `/dir/assign` is sent on the upload. The default token lives for about 10 seconds, so one chunk must finish uploading inside that window.
+Every SoloS3 variable, Compose service, and SeaweedFS flag is explained in [docs/setup.md](docs/setup.md).
