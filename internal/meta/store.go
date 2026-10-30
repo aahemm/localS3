@@ -142,6 +142,24 @@ func (s *Store) BucketExists(ctx context.Context, name string) (bool, error) {
 	return true, nil
 }
 
+// Chunks returns the needles of an object in index order.
+func (s *Store) Chunks(ctx context.Context, bucket, key string) ([]Chunk, error) {
+	rows, err := s.pool.Query(ctx, `SELECT idx, fid, byte_offset, size FROM chunks WHERE bucket = $1 AND key = $2 ORDER BY idx`, bucket, key)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Chunk
+	for rows.Next() {
+		var ch Chunk
+		if err := rows.Scan(&ch.Index, &ch.Fid, &ch.Offset, &ch.Size); err != nil {
+			return nil, err
+		}
+		out = append(out, ch)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetObject(ctx context.Context, bucket, key string) (Object, error) {
 	row := s.pool.QueryRow(ctx, objectSelect+` WHERE bucket = $1 AND key = $2`, bucket, key)
 	obj, err := scanObject(row)

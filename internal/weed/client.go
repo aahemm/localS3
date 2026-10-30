@@ -128,6 +128,40 @@ func (c *Client) Upload(ctx context.Context, a Assigned, body []byte) error {
 	return fmt.Errorf("upload %s: status %d: %s", a.Fid, resp.StatusCode, bytes.TrimSpace(slurp))
 }
 
+// Download reads one needle. The caller already knows the expected size.
+func (c *Client) Download(ctx context.Context, fid string) ([]byte, error) {
+	if fid == "" {
+		return nil, fmt.Errorf("download: empty file id")
+	}
+	loc, auth, err := c.lookup(ctx, fid)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loc+"/"+fid, nil)
+	if err != nil {
+		return nil, err
+	}
+	if auth != "" {
+		req.Header.Set("Authorization", "Bearer "+auth)
+	}
+	resp, err := c.client().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (5<<30)+1))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download %s: status %d: %s", fid, resp.StatusCode, bytes.TrimSpace(body))
+	}
+	if int64(len(body)) > 5<<30 {
+		return nil, fmt.Errorf("download %s: needle exceeds 5 GiB", fid)
+	}
+	return body, nil
+}
+
 // Delete tombstones a needle. A missing needle is success.
 func (c *Client) Delete(ctx context.Context, fid string) error {
 	if fid == "" {

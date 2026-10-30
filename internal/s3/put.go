@@ -22,6 +22,10 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, bucket, key,
 		writeError(w, requestID, resource, err)
 		return
 	}
+	if r.Header.Get("X-Amz-Copy-Source") != "" {
+		h.copyObject(w, r, bucket, key, requestID)
+		return
+	}
 	in, err := h.parsePut(r, bucket, key)
 	if err != nil {
 		writeError(w, requestID, resource, err)
@@ -142,7 +146,7 @@ func rejectUnsupported(r *http.Request) *apiError {
 	for name := range r.Header {
 		lower := strings.ToLower(name)
 		switch {
-		case strings.HasPrefix(lower, "x-amz-server-side-encryption"):
+		case strings.Contains(lower, "server-side-encryption"):
 			return fail(http.StatusNotImplemented, "NotImplemented", "Server-side encryption is not implemented.")
 		case strings.HasPrefix(lower, "x-amz-object-lock"):
 			return fail(http.StatusNotImplemented, "NotImplemented", "Object Lock is not implemented.")

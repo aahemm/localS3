@@ -105,6 +105,16 @@ func (f *Fake) serveVolume(w http.ResponseWriter, r *http.Request) {
 		f.deletes++
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
+	case http.MethodGet:
+		f.mu.Lock()
+		body, ok := f.blobs[fid]
+		f.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
 	default:
 		http.NotFound(w, r)
 	}

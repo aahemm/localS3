@@ -161,6 +161,68 @@ func TestAWSClientCreateBucketAndPutObject(t *testing.T) {
 	}
 }
 
+func TestAWSClientCopyObject(t *testing.T) {
+	srv, _, db := startServer(t, "solos3_aws_copy", "us-east-1")
+	ctx := context.Background()
+	client := awsClient(t, srv.URL, "us-east-1")
+	if _, err := client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String("photos")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.PutObject(ctx, &awss3.PutObjectInput{
+		Bucket:      aws.String("photos"),
+		Key:         aws.String("hello.txt"),
+		Body:        strings.NewReader("hello"),
+		ContentType: aws.String("text/plain"),
+		Metadata:    map[string]string{"author": "ada"},
+		Tagging:     aws.String("color=blue"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := client.CopyObject(ctx, &awss3.CopyObjectInput{
+		Bucket:            aws.String("photos"),
+		Key:               aws.String("kept.txt"),
+		CopySource:        aws.String("/photos/hello.txt"),
+		MetadataDirective: types.MetadataDirectiveCopy,
+		ContentType:       aws.String("application/ignored"),
+		Metadata:          map[string]string{"other": "no"},
+		Tagging:           aws.String("color=red"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.CopyObjectResult == nil || aws.ToString(out.CopyObjectResult.ETag) == "" {
+		t.Fatalf("copy result %+v", out.CopyObjectResult)
+	}
+	kept, err := db.GetObject(ctx, "photos", "kept.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.ContentType != "text/plain" || kept.UserMetadata["Author"] != "ada" || kept.UserMetadata["Other"] != "" || kept.Tags["color"] != "blue" {
+		t.Fatalf("sdk copy kept request headers %+v", kept)
+	}
+
+	if _, err := client.CopyObject(ctx, &awss3.CopyObjectInput{
+		Bucket:            aws.String("photos"),
+		Key:               aws.String("replaced.txt"),
+		CopySource:        aws.String("/photos/hello.txt"),
+		MetadataDirective: types.MetadataDirectiveReplace,
+		TaggingDirective:  types.TaggingDirectiveReplace,
+		ContentType:       aws.String("image/png"),
+		Metadata:          map[string]string{"title": "x"},
+		Tagging:           aws.String("color=red"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := db.GetObject(ctx, "photos", "replaced.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replaced.ContentType != "image/png" || replaced.UserMetadata["Title"] != "x" || replaced.UserMetadata["Author"] != "" || replaced.Tags["color"] != "red" {
+		t.Fatalf("sdk replace %+v", replaced)
+	}
+}
+
 func TestAWSClientCreateBucketInRegion(t *testing.T) {
 	srv, _, db := startServer(t, "solos3_aws_eu", "eu-central-1")
 	ctx := context.Background()

@@ -98,7 +98,7 @@ The service builds `.` and listens on `:9000`. It waits for Postgres and the vol
 | `CHUNK_BYTES` | unset, so the default applies | `8388608` (8 MiB) | no | Maximum bytes of one object stored in one SeaweedFS needle. A larger object is split into consecutive needles. Must be a positive integer; any other value stops the process |
 | `REPLICATION` | `000` | `000` | no | Passed through on `POST /dir/assign?replication=`. SoloS3 does not copy the bytes. `000` asks the master for a placement with no extra replica. The code is three digits: copies in other data centers, copies on other racks in the same data center, copies on other servers in the same rack. Example: `001` is one extra copy on the same rack. The volume servers in the cluster have to be able to satisfy the placement |
 | `WEED_USE_PUBLIC_URL` | unset, so off | off | no | When the value is exactly `true`, assign and lookup use the master's `publicUrl` instead of `url`. Any other value, including `1` or `TRUE`, leaves the default `url` in use |
-| `OWNER_ID` | unset | empty | no | When set, `PutObject` requires `x-amz-expected-bucket-owner` to be empty or equal to this string. A mismatch is `403 AccessDenied`. When empty, that header is not checked |
+| `OWNER_ID` | unset | empty | no | When set, `PutObject` and `CopyObject` require `x-amz-expected-bucket-owner` to be empty or equal to this string. `CopyObject` also checks `x-amz-source-expected-bucket-owner`. A mismatch is `403 AccessDenied`. When empty, those headers are not checked |
 
 Changing `POSTGRES_USER`, `POSTGRES_PASSWORD`, or `POSTGRES_DB` means changing `DATABASE_URL` to the same values. Changing the master hostname or port means changing both the master `-ip` / `-port` and `WEED_MASTER`.
 
@@ -129,7 +129,7 @@ A healthy process answers `200` with body `ok`. That check pings Postgres and `G
 
 ## Call it from a client
 
-The server implements `CreateBucket` (`PUT /bucket`) and `PutObject` (`PUT /bucket/key`). Clients use path-style addressing. Checksum calculation stays off unless you send MD5 or SHA256, because CRC32 and `aws-chunked` bodies are rejected.
+The server implements `CreateBucket` (`PUT /bucket`), `PutObject` (`PUT /bucket/key`), and `CopyObject` (`PUT /bucket/key` with `x-amz-copy-source`). Clients use path-style addressing. Checksum calculation stays off unless you send MD5 or SHA256, because CRC32 and `aws-chunked` bodies are rejected.
 
 AWS CLI, talking to the published port from the host:
 

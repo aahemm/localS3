@@ -39,9 +39,11 @@ Stored and returned on success: body, `Content-Type` (default `application/octet
 
 Integrity: `Content-MD5`, `x-amz-checksum-md5`, `x-amz-checksum-sha256`, and `x-amz-content-sha256` as either `UNSIGNED-PAYLOAD` or the hex SHA256 of the raw body. Signature Version 4, header or presigned query.
 
-Refused, so the server does not pretend to honor them: server-side encryption, Object Lock, append (`x-amz-write-offset-bytes`), aws-chunked streaming bodies, checksums other than MD5 and SHA256, and every S3 operation other than CreateBucket and PutObject.
+Refused, so the server does not pretend to honor them: server-side encryption, Object Lock, append (`x-amz-write-offset-bytes`), aws-chunked streaming bodies, checksums other than MD5 and SHA256, and every S3 operation other than CreateBucket, PutObject, and CopyObject.
 
 `CreateBucket` accepts an empty body, or a `CreateBucketConfiguration` whose `LocationConstraint` matches the server region. `us-east-1` is not sent as a constraint. A second create of a bucket you already own is `409 BucketAlreadyOwnedByYou`. A bucket is one SeaweedFS collection. Deleting that collection comes with DeleteBucket, which is not implemented yet.
+
+`CopyObject` is `PUT /destination` with `x-amz-copy-source: /bucket/key`. The bytes are read from the source needles and written to new needles, so the two keys do not share a file id. `x-amz-metadata-directive` and `x-amz-tagging-directive` default to `COPY`: content type, the other stored headers, user metadata, the website redirect, and tags come from the source, and the same headers on the request are ignored. `REPLACE` stores the request headers instead. A copy onto the same key requires `x-amz-metadata-directive: REPLACE`. `x-amz-copy-source-if-match`, `x-amz-copy-source-if-none-match`, `x-amz-copy-source-if-modified-since`, and `x-amz-copy-source-if-unmodified-since` apply to the source object. The success body is `CopyObjectResult`.
 
 ## Run
 

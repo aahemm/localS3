@@ -45,6 +45,7 @@ type Input struct {
 	Tags               map[string]string
 	ContentMD5         []byte
 	SHA256             []byte
+	ComputeSHA256      bool
 	EchoChecksumSHA256 bool
 	IfMatch            string
 	IfNoneMatch        bool
@@ -102,7 +103,7 @@ func (s *Service) Put(ctx context.Context, in Input) (Result, error) {
 		UserMetadata:       in.UserMetadata,
 		Tags:               in.Tags,
 	}
-	if in.SHA256 != nil {
+	if in.SHA256 != nil || in.ComputeSHA256 {
 		obj.ChecksumSHA256 = base64.StdEncoding.EncodeToString(shaSum)
 	}
 	garbage, err := s.Meta.CommitPut(ctx, obj, chunks, meta.Precondition{
@@ -151,7 +152,7 @@ func (s *Service) precheck(ctx context.Context, in Input) error {
 func (s *Service) writeBody(ctx context.Context, in Input) ([]meta.Chunk, []byte, []byte, error) {
 	md := md5.New()
 	var sha hash.Hash
-	if in.SHA256 != nil {
+	if in.SHA256 != nil || in.ComputeSHA256 {
 		sha = sha256.New()
 	}
 	var chunks []meta.Chunk
@@ -214,7 +215,7 @@ func (s *Service) writeBody(ctx context.Context, in Input) ([]meta.Chunk, []byte
 	var shaSum []byte
 	if sha != nil {
 		shaSum = sha.Sum(nil)
-		if !bytesEqual(shaSum, in.SHA256) {
+		if in.SHA256 != nil && !bytesEqual(shaSum, in.SHA256) {
 			s.abort(ctx, fids(chunks))
 			return nil, nil, nil, ErrSHA256
 		}

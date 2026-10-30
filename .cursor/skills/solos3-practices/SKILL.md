@@ -30,12 +30,13 @@ Keep that split. Signature math stays in `sigv4`. S3 status codes stay in `s3`. 
 - Each chunk is one needle. The file id is inserted into `pending_blobs` before the volume PUT. Replaced file ids move to `garbage_blobs` in the same transaction that publishes the new object. A chunk-state column does not replace those tables: pending needles exist before any object row, and garbage must survive a later overwrite of `(bucket, key, idx)`.
 - `objects.bucket` references `buckets(name)` with no `ON DELETE CASCADE`. `chunks` references `objects` with `ON DELETE CASCADE`.
 - String columns are `TEXT`. Key columns use `COLLATE "C"`.
-- One SeaweedFS collection per bucket. The collection name is the bucket name. Replication is the string passed to `/dir/assign`. SoloS3 does not copy bytes itself.
+- One SeaweedFS collection per bucket. The collection name is the bucket name. Replication is the string passed to `/dir/assign`. The master places replicas. `CopyObject` is separate: it reads the source needles and writes new ones, so two keys do not share a file id.
+- `CopyObject` is `PUT` with `x-amz-copy-source`. `x-amz-metadata-directive` and `x-amz-tagging-directive` default to `COPY`. On `COPY`, content type, the other stored headers, user metadata, website redirect, and tags come from the source object. The same headers on the request are ignored. `REPLACE` stores the request headers. A copy onto the same key requires metadata `REPLACE`. Source `x-amz-copy-source-if-*` headers are preconditions on the source.
 - Unsupported S3 behavior is rejected with an S3 error. A header the server cannot honor is a `4xx` or `501`, with an XML body. Silent acceptance is a bug.
 - There is one access key. A duplicate `CreateBucket` is `409 BucketAlreadyOwnedByYou`.
 - `us-east-1` rejects any `LocationConstraint`. Any other region accepts only a constraint equal to `REGION`.
 - Query parameter `x-id` is ignored. Any other query key that does not start with `x-amz-` is `501`. Presigned auth uses `x-amz-*` query keys, so those stay allowed.
-- `STREAMING-*` payload hashes and `aws-chunked` bodies are `501`. Checksums other than MD5 and SHA256 are `501`.
+- `STREAMING-*` payload hashes and `aws-chunked` bodies are `501`. Checksums other than MD5 and SHA256 are rejected. The operations this server implements are CreateBucket, PutObject, and CopyObject.
 
 ## Adding an S3 operation
 
