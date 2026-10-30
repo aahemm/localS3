@@ -10,13 +10,15 @@ import (
 	"net/http"
 	"net/textproto"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	algorithm = "AWS4-HMAC-SHA256"
-	emptySHA  = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	algorithm         = "AWS4-HMAC-SHA256"
+	emptySHA          = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	maxPresignSeconds = 604800 // 7 days, the S3 maximum for X-Amz-Expires
 )
 
 var (
@@ -35,7 +37,8 @@ type Keys map[string]string
 
 // Verify checks Authorization (header or presigned query) against keys.
 // region is the only region this server accepts in the credential scope.
-// now and skew bound X-Amz-Date. Presigned expiry is enforced when present.
+// Header auth must be within skew of X-Amz-Date. A presigned URL stays valid
+// from X-Amz-Date until X-Amz-Date plus X-Amz-Expires, which can be 7 days.
 func Verify(r *http.Request, keys Keys, region string, now time.Time, skew time.Duration) error {
 	auth, err := parseAuth(r)
 	if err != nil {
@@ -59,11 +62,8 @@ func Verify(r *http.Request, keys Keys, region string, now time.Time, skew time.
 	if auth.date != reqTime.UTC().Format("20060102") {
 		return ErrBadDate
 	}
-	if abs(now.UTC().Sub(reqTime)) > skew {
-		return ErrSkew
-	}
-	if auth.expires > 0 && now.UTC().After(reqTime.Add(time.Duration(auth.expires)*time.Second)) {
-		return ErrSkew
+	if err := checkTime(auth, reqTime, now, skew); err != nil {
+		return err
 	}
 	if !contains(auth.signedHeaders, "host") {
 		return ErrBadAuth
@@ -135,14 +135,35 @@ func parseAuth(r *http.Request) (parsed, error) {
 	if p.signature == "" || len(p.signedHeaders) == 0 {
 		return parsed{}, ErrBadAuth
 	}
-	if exp := q.Get("X-Amz-Expires"); exp != "" {
-		n, err := parseInt(exp)
-		if err != nil || n < 0 || n > 604800 {
-			return parsed{}, ErrBadAuth
-		}
-		p.expires = n
+	exp := q.Get("X-Amz-Expires")
+	n, err := parseInt(exp)
+	if err != nil || n < 1 || n > maxPresignSeconds {
+		return parsed{}, ErrBadAuth
 	}
+	p.expires = n
 	return p, nil
+}
+
+// checkTime applies the header-auth skew window, or the presigned lifetime.
+// A presigned X-Amz-Date may be skew in the future. It may be days in the past,
+// as long as now is not after X-Amz-Date plus X-Amz-Expires.
+func checkTime(auth parsed, reqTime, now time.Time, skew time.Duration) error {
+	now = now.UTC()
+	reqTime = reqTime.UTC()
+	if !auth.queryAuth {
+		if abs(now.Sub(reqTime)) > skew {
+			return ErrSkew
+		}
+		return nil
+	}
+	if reqTime.After(now.Add(skew)) {
+		return ErrSkew
+	}
+	deadline := reqTime.Add(time.Duration(auth.expires) * time.Second)
+	if now.After(deadline) {
+		return ErrSkew
+	}
+	return nil
 }
 
 func parseHeader(header string) (parsed, error) {
@@ -402,6 +423,68 @@ func Sign(r *http.Request, accessKey, secret, region, payloadHash string, now ti
 		", Signature="+sig)
 }
 
+// Presign writes a query-string signature on r and removes header auth.
+// expires is X-Amz-Expires in seconds, from 1 through 7 days.
+// payloadHash is the X-Amz-Content-Sha256 query value, usually UNSIGNED-PAYLOAD.
+func Presign(r *http.Request, accessKey, secret, region, payloadHash string, expires int64, now time.Time) error {
+	if expires < 1 || expires > maxPresignSeconds {
+		return ErrBadAuth
+	}
+	if payloadHash == "" {
+		payloadHash = "UNSIGNED-PAYLOAD"
+	}
+	if r.URL == nil {
+		return ErrBadAuth
+	}
+	if r.Host == "" {
+		r.Host = r.URL.Host
+	}
+	amz := now.UTC().Format("20060102T150405Z")
+	date := now.UTC().Format("20060102")
+	r.Header.Del("Authorization")
+	r.Header.Del("X-Amz-Date")
+	r.Header.Del("X-Amz-Content-Sha256")
+	names := []string{"host"}
+	for k := range r.Header {
+		lower := strings.ToLower(k)
+		if strings.HasPrefix(lower, "x-amz-") {
+			names = append(names, lower)
+		}
+	}
+	sort.Strings(names)
+	names = unique(names)
+	q := r.URL.Query()
+	q.Del("X-Amz-Signature")
+	q.Set("X-Amz-Algorithm", algorithm)
+	q.Set("X-Amz-Credential", accessKey+"/"+date+"/"+region+"/s3/aws4_request")
+	q.Set("X-Amz-Date", amz)
+	q.Set("X-Amz-Expires", strconv.FormatInt(expires, 10))
+	q.Set("X-Amz-SignedHeaders", strings.Join(names, ";"))
+	q.Set("X-Amz-Content-Sha256", payloadHash)
+	r.URL.RawQuery = q.Encode()
+	auth := parsed{
+		accessKey:     accessKey,
+		date:          date,
+		region:        region,
+		service:       "s3",
+		terminator:    "aws4_request",
+		signedHeaders: names,
+		queryAuth:     true,
+		expires:       expires,
+	}
+	canonical := canonicalRequest(r, auth)
+	stringToSign := strings.Join([]string{
+		algorithm,
+		amz,
+		auth.scope(),
+		hex.EncodeToString(hash([]byte(canonical))),
+	}, "\n")
+	sig := hex.EncodeToString(hmacSHA(signingKey(secret, date, region, "s3"), stringToSign))
+	q.Set("X-Amz-Signature", sig)
+	r.URL.RawQuery = q.Encode()
+	return nil
+}
+
 func unique(sorted []string) []string {
 	if len(sorted) == 0 {
 		return sorted
@@ -416,15 +499,5 @@ func unique(sorted []string) []string {
 }
 
 func parseInt(s string) (int64, error) {
-	var n int64
-	if s == "" {
-		return 0, errors.New("empty")
-	}
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			return 0, errors.New("not a number")
-		}
-		n = n*10 + int64(c-'0')
-	}
-	return n, nil
+	return strconv.ParseInt(s, 10, 64)
 }

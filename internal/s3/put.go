@@ -121,6 +121,17 @@ func (h *Handler) parsePut(r *http.Request, bucket, key string) (objects.Input, 
 	}, nil
 }
 
+// declaredPayload is the x-amz-content-sha256 value. Header auth must send it.
+// A presigned URL may omit it. Signature verification then uses UNSIGNED-PAYLOAD,
+// which is what the AWS SDK writes into a presigned PutObject.
+func declaredPayload(r *http.Request) string {
+	payload := sigv4.PayloadHash(r)
+	if payload == "" && r.Header.Get("Authorization") == "" && r.URL.Query().Get("X-Amz-Algorithm") != "" {
+		return "UNSIGNED-PAYLOAD"
+	}
+	return payload
+}
+
 // rejectExtraQuery refuses S3 subresources. x-amz-* stays because presigned
 // URLs put the signature there. x-id is the operation name the AWS SDK appends
 // (for example ?x-id=PutObject) and is not a subresource.
@@ -136,7 +147,7 @@ func rejectExtraQuery(r *http.Request, message string) *apiError {
 }
 
 func rejectUnsupported(r *http.Request) *apiError {
-	payload := sigv4.PayloadHash(r)
+	payload := declaredPayload(r)
 	if strings.HasPrefix(payload, "STREAMING-") || strings.Contains(strings.ToLower(r.Header.Get("Content-Encoding")), "aws-chunked") {
 		return fail(http.StatusNotImplemented, "NotImplemented", "aws-chunked uploads are not implemented. Sign the raw body, or set x-amz-content-sha256 to UNSIGNED-PAYLOAD.")
 	}
@@ -296,7 +307,7 @@ func checksums(r *http.Request) (md5Sum, shaSum []byte, echoSHA bool, err *apiEr
 		shaSum = sum
 		echoSHA = true
 	}
-	payload := sigv4.PayloadHash(r)
+	payload := declaredPayload(r)
 	if payload != "UNSIGNED-PAYLOAD" {
 		sum, decErr := hex.DecodeString(payload)
 		if decErr != nil || len(sum) != sha256.Size {

@@ -1,14 +1,18 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -251,6 +255,102 @@ func TestAWSClientCreateBucketInRegion(t *testing.T) {
 	if code := apiCode(err); code != "InvalidLocationConstraint" {
 		t.Fatalf("wrong region: code %q err %v", code, err)
 	}
+}
+
+func TestAWSClientPresignSevenDays(t *testing.T) {
+	const dbName = "solos3_aws_presign"
+	srv, fake, db := startServer(t, dbName, "us-east-1")
+	ctx := context.Background()
+	client := awsClient(t, srv.URL, "us-east-1")
+	if _, err := client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String("photos")}); err != nil {
+		t.Fatal(err)
+	}
+	presigner := awss3.NewPresignClient(client)
+	signed, err := presigner.PresignPutObject(ctx, &awss3.PutObjectInput{
+		Bucket: aws.String("photos"),
+		Key:    aws.String("week.txt"),
+	}, func(o *awss3.PresignOptions) {
+		o.Expires = 7 * 24 * time.Hour
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(signed.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Query().Get("X-Amz-Expires") != "604800" {
+		t.Fatalf("expires %q url %s", parsed.Query().Get("X-Amz-Expires"), signed.URL)
+	}
+
+	h := srv.Config.Handler.(*Handler)
+	tooLong, err := url.Parse(signed.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := tooLong.Query()
+	q.Set("X-Amz-Expires", "604801")
+	tooLong.RawQuery = q.Encode()
+	h.Now = time.Now
+	resp := replayPresign(t, signed.Method, tooLong.String(), signed.SignedHeader, []byte("nope"))
+	body := readAll(t, resp)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "SignatureDoesNotMatch") {
+		t.Fatalf("over cap %d %s", resp.StatusCode, body)
+	}
+
+	h.Now = func() time.Time { return time.Now().Add(6 * 24 * time.Hour) }
+	payload := []byte("week")
+	resp = replayPresign(t, signed.Method, signed.URL, signed.SignedHeader, payload)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("six days %d %s", resp.StatusCode, readAll(t, resp))
+	}
+	resp.Body.Close()
+	obj, err := db.GetObject(ctx, "photos", "week.txt")
+	if err != nil || obj.Size != int64(len(payload)) {
+		t.Fatalf("object %+v err %v", obj, err)
+	}
+	fid := chunkFid(t, dbName, "photos", "week.txt")
+	got, found := fake.Blob(fid)
+	if !found || string(got) != string(payload) {
+		t.Fatalf("needle %q found %v", got, found)
+	}
+
+	h.Now = func() time.Time { return time.Now().Add(8 * 24 * time.Hour) }
+	resp = replayPresign(t, signed.Method, signed.URL, signed.SignedHeader, []byte("late"))
+	body = readAll(t, resp)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "RequestTimeTooSkewed") {
+		t.Fatalf("expired %d %s", resp.StatusCode, body)
+	}
+	obj, err = db.GetObject(ctx, "photos", "week.txt")
+	if err != nil || obj.Size != int64(len(payload)) {
+		t.Fatalf("expired overwrite %+v err %v", obj, err)
+	}
+}
+
+func replayPresign(t *testing.T, method, rawURL string, signed http.Header, body []byte) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, rawURL, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = req.URL.Host
+	req.ContentLength = int64(len(body))
+	for key, vals := range signed {
+		if strings.EqualFold(key, "Host") {
+			if len(vals) > 0 {
+				req.Host = vals[0]
+			}
+			continue
+		}
+		for _, v := range vals {
+			req.Header.Add(key, v)
+		}
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
 }
 
 func awsClient(t *testing.T, endpoint, region string) *awss3.Client {

@@ -113,8 +113,8 @@ These are constants in the binary. Setting them in Compose has no effect.
 | Maximum object size | 5 GiB (`5368709120` bytes) | `PutObject`. A larger body is `400 EntityTooLarge` |
 | Pending needle TTL | 24 hours | The sweeper deletes needles still in `pending_blobs` after this age. A committed object is not pending |
 | Sweep interval | 1 minute | How often the process deletes expired pending needles and leftover garbage needles |
-| SigV4 clock skew | 15 minutes | `X-Amz-Date` must fall inside this window of the server clock. Presigned URLs also expire at `X-Amz-Date` plus `X-Amz-Expires` |
-| Presign lifetime cap | 604800 seconds (7 days) | A larger `X-Amz-Expires` is rejected as a malformed signature |
+| SigV4 clock skew | 15 minutes | Header auth: `X-Amz-Date` must fall inside this window of the server clock. A presigned `X-Amz-Date` may be at most this far in the future. The URL then stays valid until `X-Amz-Date` plus `X-Amz-Expires`, which is not limited to 15 minutes |
+| Presign lifetime cap | 604800 seconds (7 days) | `X-Amz-Expires` must be an integer from 1 through 604800. Missing, zero, or larger is `403 SignatureDoesNotMatch`. A request after that lifetime is `403 RequestTimeTooSkewed` |
 | Read header timeout | 10 seconds | `http.Server` limit for reading request headers |
 | Shutdown timeout | 10 seconds | Grace period after SIGINT or SIGTERM |
 | Volume delete timeout | 30 seconds | Best-effort needle delete after the object row is already committed |
@@ -147,6 +147,8 @@ aws s3api put-object --endpoint-url http://127.0.0.1:9000 --bucket photos --key 
 The AWS SDK for Go uses the same two settings: `UsePathStyle` and request checksums only when the operation requires them. `internal/s3/e2e_aws_test.go` is the working example. The SDK adds `?x-id=PutObject`. SoloS3 accepts that query and ignores it.
 
 An HTTP endpoint makes the Go SDK sign the hex SHA256 of the raw body. An HTTPS endpoint makes it send `UNSIGNED-PAYLOAD`. Both are accepted. This Compose file serves plain HTTP.
+
+A presigned URL is a different clock. `X-Amz-Expires` may be up to 604800 seconds (7 days) after `X-Amz-Date`. The 15-minute skew applies to header auth, and to how far in the future a presigned `X-Amz-Date` may be. The AWS SDK for Go presigns `PutObject` with `UNSIGNED-PAYLOAD` and does not put `x-amz-content-sha256` on the URL. SoloS3 accepts that omission.
 
 ## Running SoloS3 on the host instead of in Compose
 

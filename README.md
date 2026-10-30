@@ -37,7 +37,7 @@ Addressing is path-style: `PUT /photos/hello.txt`. The AWS sample uses `PUT /hel
 
 Stored and returned on success: body, `Content-Type` (default `application/octet-stream`), `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Cache-Control`, `Expires`, `x-amz-meta-*`, `x-amz-tagging`, `x-amz-website-redirect-location`. Storage class `STANDARD` only. ACLs `private` and `bucket-owner-full-control` are accepted and ignored; any other ACL is `AccessControlListNotSupported`.
 
-Integrity: `Content-MD5`, `x-amz-checksum-md5`, `x-amz-checksum-sha256`, and `x-amz-content-sha256` as either `UNSIGNED-PAYLOAD` or the hex SHA256 of the raw body. Signature Version 4, header or presigned query.
+Integrity: `Content-MD5`, `x-amz-checksum-md5`, `x-amz-checksum-sha256`, and `x-amz-content-sha256` as either `UNSIGNED-PAYLOAD` or the hex SHA256 of the raw body. Header auth must send `x-amz-content-sha256`. A presigned URL may omit it, which means `UNSIGNED-PAYLOAD`. Signature Version 4 header auth must be within 15 minutes of `X-Amz-Date`. A presigned URL stays valid for `X-Amz-Expires` seconds after `X-Amz-Date`, from 1 second through 7 days (604800).
 
 Refused, so the server does not pretend to honor them: server-side encryption, Object Lock, append (`x-amz-write-offset-bytes`), aws-chunked streaming bodies, checksums other than MD5 and SHA256, and every S3 operation other than CreateBucket, PutObject, and CopyObject.
 
