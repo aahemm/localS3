@@ -39,13 +39,17 @@ CREATE TABLE chunks (
     FOREIGN KEY (bucket, key) REFERENCES objects (bucket, key) ON DELETE CASCADE
 );
 
--- File ids uploaded to a volume server and not yet referenced by an object.
+-- File ids uploaded to a volume server and not yet published.
+-- The sweeper may delete the needle only after this row is gone.
+-- Commit publishes the file id only while the row is still here.
 CREATE TABLE pending_blobs (
     fid TEXT PRIMARY KEY,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- File ids whose object row no longer points at them. Safe to DELETE on the volume.
+-- File ids that are candidates for a volume DELETE.
+-- A row whose file id is still in chunks or pending_blobs is a stale mark:
+-- drop the row and keep the bytes.
 CREATE TABLE garbage_blobs (
     fid TEXT PRIMARY KEY,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()

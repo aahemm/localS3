@@ -111,8 +111,8 @@ These are constants in the binary. Setting them in Compose has no effect.
 | Constant | Value | Where it applies |
 |---|---|---|
 | Maximum object size | 5 GiB (`5368709120` bytes) | `PutObject`. A larger body is `400 EntityTooLarge` |
-| Pending needle TTL | 24 hours | The sweeper deletes needles still in `pending_blobs` after this age. A committed object is not pending |
-| Sweep interval | 1 minute | How often the process deletes expired pending needles and leftover garbage needles |
+| Pending needle TTL | 24 hours | The sweeper claims `pending_blobs` rows older than this, then deletes those volume bytes. A commit publishes a file id only while its pending row is still present. A file id that `chunks` still references is kept |
+| Sweep interval | 1 minute | How often the process claims expired pending needles and deletes garbage needles that no chunk still references |
 | SigV4 clock skew | 15 minutes | Header auth: `X-Amz-Date` must fall inside this window of the server clock. A presigned `X-Amz-Date` may be at most this far in the future. The URL then stays valid until `X-Amz-Date` plus `X-Amz-Expires`, which is not limited to 15 minutes |
 | Presign lifetime cap | 604800 seconds (7 days) | `X-Amz-Expires` must be an integer from 1 through 604800. Missing, zero, or larger is `403 SignatureDoesNotMatch`. A request after that lifetime is `403 RequestTimeTooSkewed` |
 | Read header timeout | 10 seconds | `http.Server` limit for reading request headers |

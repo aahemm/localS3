@@ -21,7 +21,10 @@ var (
 	ErrNoSuchBucket = errors.New("bucket not found")
 	ErrBucketExists = errors.New("bucket exists")
 	ErrCondition    = errors.New("precondition failed")
-	errRetry        = errors.New("retry commit")
+	// ErrPendingLost means the sweeper claimed the upload's file id before commit.
+	// The object row was not written.
+	ErrPendingLost = errors.New("pending blob lost")
+	errRetry       = errors.New("retry commit")
 )
 
 // Object is the Postgres record for one key. ETag is the hex MD5 without quotes.
@@ -170,8 +173,23 @@ func (s *Store) GetObject(ctx context.Context, bucket, key string) (Object, erro
 }
 
 func (s *Store) InsertPending(ctx context.Context, fid string) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO pending_blobs (fid) VALUES ($1) ON CONFLICT (fid) DO NOTHING`, fid)
-	return err
+	if fid == "" {
+		return errors.New("empty file id")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	// Wait out a sweeper that has this file id locked, then drop a stale
+	// garbage mark before the new upload owns the needle.
+	if _, err := tx.Exec(ctx, `DELETE FROM garbage_blobs WHERE fid = $1`, fid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO pending_blobs (fid) VALUES ($1) ON CONFLICT (fid) DO NOTHING`, fid); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) DeletePending(ctx context.Context, fids []string) error {
@@ -210,6 +228,111 @@ func (s *Store) ExpiredPending(ctx context.Context, cutoff time.Time, limit int)
 	}
 	defer rows.Close()
 	return collectFids(rows)
+}
+
+// Reap claims expired pending file ids, then deletes volume bytes for garbage
+// that no chunk and no pending row still references. reap runs while that
+// garbage row is locked, so a commit cannot publish the file id underneath the
+// volume DELETE. A non-nil reap error leaves the row for a later pass.
+func (s *Store) Reap(ctx context.Context, cutoff time.Time, limit int, reap func(fid string) error) error {
+	if reap == nil {
+		return errors.New("reap function is nil")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if err := s.retireExpiredPending(ctx, cutoff, limit); err != nil {
+		return err
+	}
+	candidates, err := s.Garbage(ctx, limit)
+	if err != nil {
+		return err
+	}
+	for _, fid := range candidates {
+		if err := s.reapOne(ctx, fid, reap); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) retireExpiredPending(ctx context.Context, cutoff time.Time, limit int) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM pending_blobs p
+		WHERE p.fid IN (
+			SELECT fid FROM pending_blobs
+			WHERE created_at < $1
+			  AND EXISTS (SELECT 1 FROM chunks c WHERE c.fid = pending_blobs.fid)
+			ORDER BY created_at
+			LIMIT $2
+			FOR UPDATE SKIP LOCKED
+		)`, cutoff, limit); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		WITH claimed AS (
+			SELECT fid FROM pending_blobs
+			WHERE created_at < $1
+			  AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.fid = pending_blobs.fid)
+			ORDER BY created_at
+			LIMIT $2
+			FOR UPDATE SKIP LOCKED
+		),
+		removed AS (
+			DELETE FROM pending_blobs p
+			USING claimed
+			WHERE p.fid = claimed.fid
+			RETURNING p.fid
+		)
+		INSERT INTO garbage_blobs (fid)
+		SELECT fid FROM removed
+		ON CONFLICT (fid) DO NOTHING`, cutoff, limit); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) reapOne(ctx context.Context, fid string, reap func(fid string) error) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var locked string
+	err = tx.QueryRow(ctx, `
+		SELECT fid FROM garbage_blobs WHERE fid = $1 FOR UPDATE SKIP LOCKED`, fid).Scan(&locked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var referenced bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM chunks c WHERE c.fid = $1)
+		    OR EXISTS (SELECT 1 FROM pending_blobs p WHERE p.fid = $1)`, locked).Scan(&referenced); err != nil {
+		return err
+	}
+	if referenced {
+		if _, err := tx.Exec(ctx, `DELETE FROM garbage_blobs WHERE fid = $1`, locked); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if reap != nil {
+		if err := reap(locked); err != nil {
+			return nil
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM garbage_blobs WHERE fid = $1`, locked); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // Garbage returns file ids waiting for a volume DELETE.
@@ -287,6 +410,28 @@ func (s *Store) commitPut(ctx context.Context, obj Object, chunks []Chunk, pre P
 		return nil, ErrCondition
 	}
 
+	want, err := chunkFids(chunks)
+	if err != nil {
+		return nil, err
+	}
+	if len(want) > 0 {
+		rows, err := tx.Query(ctx, `SELECT fid FROM pending_blobs WHERE fid = ANY($1) FOR UPDATE`, want)
+		if err != nil {
+			return nil, err
+		}
+		got, err := collectFids(rows)
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		if len(got) != len(want) {
+			return nil, ErrPendingLost
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM garbage_blobs WHERE fid = ANY($1)`, want); err != nil {
+			return nil, err
+		}
+	}
+
 	if exists {
 		if _, err := tx.Exec(ctx, `UPDATE objects SET
 			size = $3, etag = $4, content_type = $5,
@@ -339,10 +484,27 @@ func (s *Store) commitPut(ctx context.Context, obj Object, chunks []Chunk, pre P
 	if err != nil {
 		return nil, err
 	}
+	fresh := make(map[string]struct{}, len(want))
+	for _, fid := range want {
+		fresh[fid] = struct{}{}
+	}
+	var garbageOut []string
+	seenGarbage := make(map[string]struct{}, len(old))
 	for _, fid := range old {
+		if fid == "" {
+			continue
+		}
+		if _, ok := fresh[fid]; ok {
+			continue
+		}
+		if _, ok := seenGarbage[fid]; ok {
+			continue
+		}
+		seenGarbage[fid] = struct{}{}
 		if _, err := tx.Exec(ctx, `INSERT INTO garbage_blobs (fid) VALUES ($1) ON CONFLICT (fid) DO NOTHING`, fid); err != nil {
 			return nil, err
 		}
+		garbageOut = append(garbageOut, fid)
 	}
 
 	for _, ch := range chunks {
@@ -351,19 +513,35 @@ func (s *Store) commitPut(ctx context.Context, obj Object, chunks []Chunk, pre P
 			return nil, err
 		}
 	}
-	if len(chunks) > 0 {
-		fids := make([]string, len(chunks))
-		for i, ch := range chunks {
-			fids[i] = ch.Fid
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM pending_blobs WHERE fid = ANY($1)`, fids); err != nil {
+	if len(want) > 0 {
+		tag, err := tx.Exec(ctx, `DELETE FROM pending_blobs WHERE fid = ANY($1)`, want)
+		if err != nil {
 			return nil, err
+		}
+		if tag.RowsAffected() != int64(len(want)) {
+			return nil, ErrPendingLost
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return old, nil
+	return garbageOut, nil
+}
+
+func chunkFids(chunks []Chunk) ([]string, error) {
+	seen := make(map[string]struct{}, len(chunks))
+	out := make([]string, 0, len(chunks))
+	for _, ch := range chunks {
+		if ch.Fid == "" {
+			return nil, errors.New("empty file id")
+		}
+		if _, ok := seen[ch.Fid]; ok {
+			continue
+		}
+		seen[ch.Fid] = struct{}{}
+		out = append(out, ch.Fid)
+	}
+	return out, nil
 }
 
 const objectSelect = `SELECT bucket, key, size, etag, content_type,

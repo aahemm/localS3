@@ -54,7 +54,7 @@ Keep that split. Signature math stays in `sigv4`. S3 status codes stay in `s3`. 
 - Header auth is valid while `X-Amz-Date` is within 15 minutes of the server clock. `authorize` passes that window to `sigv4.Verify`. A presigned URL is valid from `X-Amz-Date` (at most 15 minutes in the future) until `X-Amz-Date` plus `X-Amz-Expires`. `X-Amz-Expires` is an integer from 1 through 604800. Do not apply the 15-minute window to how old a presigned `X-Amz-Date` is.
 - Header auth must send `x-amz-content-sha256`. A presigned URL that omits it is `UNSIGNED-PAYLOAD`, which is what `Verify` uses when the query has no hash. Do not require the header on query auth.
 - Needle deletes that run after commit use a detached context. A canceled request must still be able to delete garbage.
-- The sweeper runs once a minute. Pending needles expire after `PendingTTL` (24 hours, a constant in `config`).
+- The sweeper runs once a minute. It claims expired `pending_blobs` rows (24 hours, `PendingTTL`) by moving them to `garbage_blobs`, then volume-deletes a garbage file id only while that row is locked and neither `chunks` nor `pending_blobs` references it. `CommitPut` publishes a file id only when its pending row is still there, and clears a garbage mark for that id in the same transaction. A swept file id is not published. A published file id is not deleted.
 
 ## Schema
 

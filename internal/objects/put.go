@@ -270,20 +270,17 @@ func (s *Service) deleteFids(ctx context.Context, ids []string) {
 }
 
 // Sweep deletes needles left behind by a crashed upload or a failed volume DELETE.
+// It claims each file id before the volume DELETE. A commit that still holds the
+// pending row publishes that file id, and this pass leaves its bytes alone.
 func (s *Service) Sweep(ctx context.Context, pendingTTL time.Duration) error {
 	if pendingTTL <= 0 {
 		pendingTTL = config.DefaultPendingTTL
 	}
-	pending, err := s.Meta.ExpiredPending(ctx, time.Now().Add(-pendingTTL), 100)
-	if err != nil {
-		return err
-	}
-	garbage, err := s.Meta.Garbage(ctx, 100)
-	if err != nil {
-		return err
-	}
-	s.deleteFids(ctx, append(pending, garbage...))
-	return s.Meta.DeletePending(ctx, pending)
+	return s.Meta.Reap(ctx, time.Now().Add(-pendingTTL), 100, func(fid string) error {
+		dctx, cancel := weed.DeleteTimeout(context.WithoutCancel(ctx))
+		defer cancel()
+		return s.Weed.Delete(dctx, fid)
+	})
 }
 
 func readChunk(r io.Reader, dst []byte) (int, error) {

@@ -27,7 +27,7 @@ PutObject is all or nothing:
 3. The body is read in chunks (8 MiB by default, 5 GiB maximum). Each chunk is `POST /dir/assign?collection=<bucket>` and then `PUT` to the volume server. The file id is recorded as pending before the upload.
 4. The ETag is the hex MD5 of the whole body. `Content-MD5` and `x-amz-checksum-sha256` are checked against the bytes just stored. A mismatch deletes the new needles and does not change the object row (`400 BadDigest`).
 5. One Postgres transaction replaces the object row and its chunk list. The previous file ids are marked garbage in that same transaction. The `200` response, with a quoted ETag, is sent only after that commit.
-6. A sweeper deletes pending needles older than 24 hours and any garbage the volume delete did not finish. A crash cannot publish a partial object, because clients only see a key that has a committed row.
+6. A sweeper claims pending needles older than 24 hours and deletes those volume bytes only after the pending row is gone. A commit that loses that race does not publish the file id. Garbage left by a failed volume delete is removed the same way, and a file id that a chunk still references is kept. A crash cannot publish a partial object, because clients only see a key that has a committed row.
 
 An unconditional overwrite stores new needles, commits the new row, then tombstones the old needles. Two overlapping unconditional puts: the last transaction to commit is the object. A precondition that passes the initial check and fails inside the commit is `409 ConditionalRequestConflict`.
 
