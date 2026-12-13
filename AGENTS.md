@@ -1,5 +1,13 @@
 # AGENTS.md
 
+## Project context
+
+- Architecture and behavior: `specs/architecture.md` and `specs/api/`.
+- Setup and configuration: `docs/setup.md`.
+- Code practices skill: `skills/locals3-practices/SKILL.md`. It is also
+  reachable as `.cursor/skills/locals3-practices` and
+  `.claude/skills/locals3-practices` through symlinks.
+
 ## Engineering Practices
 
 - Keep changes small, focused, and reviewable. One concern per change.

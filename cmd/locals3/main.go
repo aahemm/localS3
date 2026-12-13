@@ -10,12 +10,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/aahemm/SoloS3/internal/config"
-	"github.com/aahemm/SoloS3/internal/meta"
-	"github.com/aahemm/SoloS3/internal/objects"
-	"github.com/aahemm/SoloS3/internal/s3"
-	"github.com/aahemm/SoloS3/internal/sigv4"
-	"github.com/aahemm/SoloS3/internal/weed"
+	"github.com/aahemm/localS3/internal/config"
+	"github.com/aahemm/localS3/internal/objects"
+	"github.com/aahemm/localS3/internal/s3"
+	"github.com/aahemm/localS3/internal/sigv4"
+	"github.com/aahemm/localS3/internal/store"
 )
 
 func main() {
@@ -27,16 +26,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	db, err := meta.Open(ctx, cfg.DatabaseURL)
+	st, err := store.Open(cfg.DataDir)
 	if err != nil {
-		slog.Error("database", "err", err)
+		slog.Error("data dir", "err", err)
 		os.Exit(1)
 	}
-	defer db.Close()
-
-	blobs := weed.New(cfg.WeedMaster, cfg.Replication, cfg.UsePublicURL)
-	svc := &objects.Service{Meta: db, Weed: blobs, ChunkSize: cfg.ChunkBytes}
-	go sweep(ctx, svc, cfg.PendingTTL)
+	svc := &objects.Service{Store: st}
+	go sweep(ctx, svc, cfg.OrphanTTL)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -49,22 +45,24 @@ func main() {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	slog.Info("listening", "addr", cfg.ListenAddr)
+	slog.Info("listening", "addr", cfg.ListenAddr, "data_dir", st.Root)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("listen", "err", err)
 		os.Exit(1)
 	}
 }
 
+// sweep removes upload scratch files and blobs no record names. The TTL
+// keeps blobs that a publish is still naming into a record.
 func sweep(ctx context.Context, svc *objects.Service, ttl time.Duration) {
-	tick := time.NewTicker(time.Minute)
+	tick := time.NewTicker(config.DefaultSweepEvery)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if err := svc.Sweep(ctx, ttl); err != nil {
+			if err := svc.Sweep(ttl); err != nil {
 				slog.Error("sweep", "err", err)
 			}
 		}

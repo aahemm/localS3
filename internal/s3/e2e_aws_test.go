@@ -4,10 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,14 +19,10 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
-	"github.com/jackc/pgx/v5"
-
-	"github.com/aahemm/SoloS3/internal/testutil"
 )
 
 func TestAWSClientCreateBucketAndPutObject(t *testing.T) {
-	const dbName = "solos3_aws"
-	srv, fake, db := startServer(t, dbName, "us-east-1")
+	srv, st := startServer(t, "us-east-1")
 	ctx := context.Background()
 	client := awsClient(t, srv.URL, "us-east-1")
 
@@ -47,7 +42,7 @@ func TestAWSClientCreateBucketAndPutObject(t *testing.T) {
 	if aws.ToString(created.Location) != "/photos" {
 		t.Fatalf("location %q", aws.ToString(created.Location))
 	}
-	ok, err := db.BucketExists(ctx, "photos")
+	ok, err := st.BucketExists("photos")
 	if err != nil || !ok {
 		t.Fatalf("bucket exists %v err %v", ok, err)
 	}
@@ -72,7 +67,7 @@ func TestAWSClientCreateBucketAndPutObject(t *testing.T) {
 	if code := apiCode(err); code != "InvalidLocationConstraint" {
 		t.Fatalf("location: code %q err %v", code, err)
 	}
-	if ok, err := db.BucketExists(ctx, "west"); err != nil || ok {
+	if ok, err := st.BucketExists("west"); err != nil || ok {
 		t.Fatalf("rejected bucket stored: %v err %v", ok, err)
 	}
 
@@ -101,21 +96,42 @@ func TestAWSClientCreateBucketAndPutObject(t *testing.T) {
 	if aws.ToString(out.ETag) != wantETag {
 		t.Fatalf("etag %q", aws.ToString(out.ETag))
 	}
-	obj, err := db.GetObject(ctx, "photos", "hello.txt")
+	obj, err := st.Object("photos", "hello.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sha := sha256.Sum256([]byte(body))
-	if obj.ContentType != "text/plain" || obj.UserMetadata["Author"] != "ada" || obj.Tags["color"] != "blue" || obj.Size != int64(len(body)) || obj.ETag != hex.EncodeToString(sum[:]) {
+	if obj.ContentType != "text/plain" || obj.UserMetadata["Author"] != "ada" || obj.Tags["color"] != "blue" || obj.Size != int64(len(body)) {
 		t.Fatalf("object %+v", obj)
 	}
-	if obj.ChecksumSHA256 != base64.StdEncoding.EncodeToString(sha[:]) {
-		t.Fatalf("checksum %q", obj.ChecksumSHA256)
+
+	// The read path answers for the write path: read the object back through
+	// the SDK and compare every stored header to the bytes.
+	got, err := client.GetObject(ctx, &awss3.GetObjectInput{
+		Bucket: aws.String("photos"),
+		Key:    aws.String("hello.txt"),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	fid := chunkFid(t, dbName, "photos", "hello.txt")
-	got, found := fake.Blob(fid)
-	if !found || string(got) != body {
-		t.Fatalf("needle %q found %v", got, found)
+	defer got.Body.Close()
+	slurp, err := io.ReadAll(got.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(slurp) != body {
+		t.Fatalf("get body %q", slurp)
+	}
+	if aws.ToString(got.ContentType) != "text/plain" {
+		t.Fatalf("get content type %q", aws.ToString(got.ContentType))
+	}
+	if aws.ToString(got.ETag) != wantETag {
+		t.Fatalf("get etag %q", aws.ToString(got.ETag))
+	}
+	if aws.ToInt64(got.ContentLength) != int64(len(body)) {
+		t.Fatalf("get content length %d", aws.ToInt64(got.ContentLength))
+	}
+	if got.Metadata["author"] != "ada" {
+		t.Fatalf("get metadata %v", got.Metadata)
 	}
 
 	_, err = client.PutObject(ctx, &awss3.PutObjectInput{
@@ -141,14 +157,17 @@ func TestAWSClientCreateBucketAndPutObject(t *testing.T) {
 	if aws.ToString(out.ETag) != `"`+hex.EncodeToString(nextSum[:])+`"` {
 		t.Fatalf("overwrite etag %q", aws.ToString(out.ETag))
 	}
-	fid = chunkFid(t, dbName, "photos", "hello.txt")
-	got, found = fake.Blob(fid)
-	if !found || string(got) != next {
-		t.Fatalf("overwrite needle %q found %v", got, found)
+	got, err = client.GetObject(ctx, &awss3.GetObjectInput{
+		Bucket: aws.String("photos"),
+		Key:    aws.String("hello.txt"),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	assigns, uploads, deletes := fake.Counts()
-	if assigns != 2 || uploads != 2 || deletes != 1 {
-		t.Fatalf("weed assigns %d uploads %d deletes %d", assigns, uploads, deletes)
+	slurp, _ = io.ReadAll(got.Body)
+	got.Body.Close()
+	if string(slurp) != next {
+		t.Fatalf("overwrite body %q", slurp)
 	}
 
 	empty, err := client.PutObject(ctx, &awss3.PutObjectInput{
@@ -163,10 +182,18 @@ func TestAWSClientCreateBucketAndPutObject(t *testing.T) {
 	if aws.ToString(empty.ETag) != `"`+hex.EncodeToString(emptySum[:])+`"` {
 		t.Fatalf("empty etag %q", aws.ToString(empty.ETag))
 	}
+
+	_, err = client.GetObject(ctx, &awss3.GetObjectInput{
+		Bucket: aws.String("photos"),
+		Key:    aws.String("missing.txt"),
+	})
+	if code := apiCode(err); code != "NoSuchKey" {
+		t.Fatalf("missing key: code %q err %v", code, err)
+	}
 }
 
 func TestAWSClientCopyObject(t *testing.T) {
-	srv, _, db := startServer(t, "solos3_aws_copy", "us-east-1")
+	srv, st := startServer(t, "us-east-1")
 	ctx := context.Background()
 	client := awsClient(t, srv.URL, "us-east-1")
 	if _, err := client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String("photos")}); err != nil {
@@ -198,12 +225,24 @@ func TestAWSClientCopyObject(t *testing.T) {
 	if out.CopyObjectResult == nil || aws.ToString(out.CopyObjectResult.ETag) == "" {
 		t.Fatalf("copy result %+v", out.CopyObjectResult)
 	}
-	kept, err := db.GetObject(ctx, "photos", "kept.txt")
+	kept, err := st.Object("photos", "kept.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if kept.ContentType != "text/plain" || kept.UserMetadata["Author"] != "ada" || kept.UserMetadata["Other"] != "" || kept.Tags["color"] != "blue" {
 		t.Fatalf("sdk copy kept request headers %+v", kept)
+	}
+	got, err := client.GetObject(ctx, &awss3.GetObjectInput{
+		Bucket: aws.String("photos"),
+		Key:    aws.String("kept.txt"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slurp, _ := io.ReadAll(got.Body)
+	got.Body.Close()
+	if string(slurp) != "hello" {
+		t.Fatalf("copied bytes %q", slurp)
 	}
 
 	if _, err := client.CopyObject(ctx, &awss3.CopyObjectInput{
@@ -218,7 +257,7 @@ func TestAWSClientCopyObject(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	replaced, err := db.GetObject(ctx, "photos", "replaced.txt")
+	replaced, err := st.Object("photos", "replaced.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +267,7 @@ func TestAWSClientCopyObject(t *testing.T) {
 }
 
 func TestAWSClientCreateBucketInRegion(t *testing.T) {
-	srv, _, db := startServer(t, "solos3_aws_eu", "eu-central-1")
+	srv, st := startServer(t, "eu-central-1")
 	ctx := context.Background()
 	client := awsClient(t, srv.URL, "eu-central-1")
 
@@ -241,7 +280,7 @@ func TestAWSClientCreateBucketInRegion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, err := db.BucketExists(ctx, "photos")
+	ok, err := st.BucketExists("photos")
 	if err != nil || !ok {
 		t.Fatalf("bucket exists %v err %v", ok, err)
 	}
@@ -258,8 +297,7 @@ func TestAWSClientCreateBucketInRegion(t *testing.T) {
 }
 
 func TestAWSClientPresignSevenDays(t *testing.T) {
-	const dbName = "solos3_aws_presign"
-	srv, fake, db := startServer(t, dbName, "us-east-1")
+	srv, _ := startServer(t, "us-east-1")
 	ctx := context.Background()
 	client := awsClient(t, srv.URL, "us-east-1")
 	if _, err := client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String("photos")}); err != nil {
@@ -305,14 +343,22 @@ func TestAWSClientPresignSevenDays(t *testing.T) {
 		t.Fatalf("six days %d %s", resp.StatusCode, readAll(t, resp))
 	}
 	resp.Body.Close()
-	obj, err := db.GetObject(ctx, "photos", "week.txt")
-	if err != nil || obj.Size != int64(len(payload)) {
-		t.Fatalf("object %+v err %v", obj, err)
+
+	// The object written by the presigned URL reads back through the SDK.
+	// The handler clock returns to the real time first: the SDK signs with
+	// its own clock, and the future-shifted handler rejects header auth.
+	h.Now = time.Now
+	got, err := client.GetObject(ctx, &awss3.GetObjectInput{
+		Bucket: aws.String("photos"),
+		Key:    aws.String("week.txt"),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	fid := chunkFid(t, dbName, "photos", "week.txt")
-	got, found := fake.Blob(fid)
-	if !found || string(got) != string(payload) {
-		t.Fatalf("needle %q found %v", got, found)
+	slurp, _ := io.ReadAll(got.Body)
+	got.Body.Close()
+	if string(slurp) != string(payload) {
+		t.Fatalf("week bytes %q", slurp)
 	}
 
 	h.Now = func() time.Time { return time.Now().Add(8 * 24 * time.Hour) }
@@ -321,9 +367,79 @@ func TestAWSClientPresignSevenDays(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "RequestTimeTooSkewed") {
 		t.Fatalf("expired %d %s", resp.StatusCode, body)
 	}
-	obj, err = db.GetObject(ctx, "photos", "week.txt")
-	if err != nil || obj.Size != int64(len(payload)) {
-		t.Fatalf("expired overwrite %+v err %v", obj, err)
+	h.Now = time.Now
+	got, err = client.GetObject(ctx, &awss3.GetObjectInput{
+		Bucket: aws.String("photos"),
+		Key:    aws.String("week.txt"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slurp, _ = io.ReadAll(got.Body)
+	got.Body.Close()
+	if string(slurp) != string(payload) {
+		t.Fatalf("expired overwrite %q", slurp)
+	}
+}
+
+// A presigned GetObject is the read feature handed to a client that cannot
+// sign headers: one URL, no Authorization, a plain fetch.
+func TestAWSClientPresignedGetObject(t *testing.T) {
+	srv, _ := startServer(t, "us-east-1")
+	ctx := context.Background()
+	client := awsClient(t, srv.URL, "us-east-1")
+	if _, err := client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String("photos")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.PutObject(ctx, &awss3.PutObjectInput{
+		Bucket:      aws.String("photos"),
+		Key:         aws.String("shared.txt"),
+		Body:        strings.NewReader("shared"),
+		ContentType: aws.String("text/plain"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	presigner := awss3.NewPresignClient(client)
+	signed, err := presigner.PresignGetObject(ctx, &awss3.GetObjectInput{
+		Bucket: aws.String("photos"),
+		Key:    aws.String("shared.txt"),
+	}, func(o *awss3.PresignOptions) {
+		o.Expires = time.Hour
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(signed.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slurp, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || string(slurp) != "shared" {
+		t.Fatalf("presigned get %d %q", resp.StatusCode, slurp)
+	}
+	if resp.Header.Get("Content-Type") != "text/plain" {
+		t.Fatalf("presigned content type %q", resp.Header.Get("Content-Type"))
+	}
+
+	// Tampering with the signed URL invalidates it.
+	tampered, err := url.Parse(signed.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := tampered.Query()
+	q.Set("X-Amz-Expires", "604801")
+	tampered.RawQuery = q.Encode()
+	resp, err = http.Get(tampered.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := readAll(t, resp)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "SignatureDoesNotMatch") {
+		t.Fatalf("tampered %d %s", resp.StatusCode, body)
 	}
 }
 
@@ -365,7 +481,8 @@ func awsClient(t *testing.T, endpoint, region string) *awss3.Client {
 	return awss3.NewFromConfig(cfg, func(o *awss3.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
-		// Default checksums are CRC32 over an aws-chunked body. PutObject does not require one.
+		// Default checksums are CRC32 over an aws-chunked body. Neither is
+		// implemented; checksums travel as x-amz-checksum-sha256 when sent.
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
@@ -377,19 +494,4 @@ func apiCode(err error) string {
 		return api.ErrorCode()
 	}
 	return ""
-}
-
-func chunkFid(t *testing.T, dbName, bucket, key string) string {
-	t.Helper()
-	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, testutil.DSN(t, dbName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { conn.Close(ctx) })
-	var fid string
-	if err := conn.QueryRow(ctx, `SELECT fid FROM chunks WHERE bucket = $1 AND key = $2`, bucket, key).Scan(&fid); err != nil {
-		t.Fatal(err)
-	}
-	return fid
 }

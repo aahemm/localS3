@@ -1,8 +1,8 @@
-// Package objects implements PutObject against SeaweedFS volumes and Postgres.
+// Package objects implements LocalS3's PutObject, GetObject, and CopyObject
+// over the local-filesystem store.
 package objects
 
 import (
-	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,11 +10,11 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"os"
 	"time"
 
-	"github.com/aahemm/SoloS3/internal/config"
-	"github.com/aahemm/SoloS3/internal/meta"
-	"github.com/aahemm/SoloS3/internal/weed"
+	"github.com/aahemm/localS3/internal/config"
+	"github.com/aahemm/localS3/internal/store"
 )
 
 var (
@@ -24,7 +24,13 @@ var (
 	ErrSHA256       = errors.New("sha256 mismatch")
 	ErrIncomplete   = errors.New("incomplete body")
 	ErrTooLarge     = errors.New("entity too large")
+	ErrNotModified  = errors.New("not modified")
 )
+
+// bodyBuffer is the read slice size while hashing the upload into the
+// scratch file. It is a memory bound, not a stored chunk: the whole object
+// becomes one blob.
+const bodyBuffer = 1 << 20
 
 // Input is one PutObject call after the HTTP headers have been validated.
 type Input struct {
@@ -57,40 +63,55 @@ type Result struct {
 	ChecksumSHA256 string
 }
 
-// Service stores whole objects. A success means the object row and every byte are durable.
+// Service stores whole objects. A success means the record and every byte are
+// on disk and fsynced.
 type Service struct {
-	Meta      *meta.Store
-	Weed      *weed.Client
-	ChunkSize int
+	Store *store.Store
 }
 
-func (s *Service) Put(ctx context.Context, in Input) (Result, error) {
-	if s.ChunkSize <= 0 {
-		s.ChunkSize = config.DefaultChunkBytes
-	}
-	exists, err := s.Meta.BucketExists(ctx, in.Bucket)
+func (s *Service) Put(in Input) (Result, error) {
+	exists, err := s.Store.BucketExists(in.Bucket)
 	if err != nil {
 		return Result{}, err
 	}
 	if !exists {
-		return Result{}, meta.ErrNoSuchBucket
+		return Result{}, store.ErrNoSuchBucket
 	}
 	if in.HasLength && in.ContentLength > config.MaxPutObjectBytes {
 		return Result{}, ErrTooLarge
 	}
-	if err := s.precheck(ctx, in); err != nil {
+	if err := s.precheck(in); err != nil {
 		return Result{}, err
 	}
 
-	chunks, sum, shaSum, err := s.writeBody(ctx, in)
+	scratch, err := s.Store.TempFile(in.Bucket)
 	if err != nil {
 		return Result{}, err
 	}
+	defer func() {
+		if scratch != nil {
+			_ = scratch.Close()
+			_ = os.Remove(scratch.Name())
+		}
+	}()
+
+	sum, shaSum, size, err := s.writeBody(scratch, in)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := scratch.Sync(); err != nil {
+		return Result{}, err
+	}
+	scratchPath := scratch.Name()
+	if err := scratch.Close(); err != nil {
+		return Result{}, err
+	}
+	scratch = nil
+
 	etag := hex.EncodeToString(sum)
-	obj := meta.Object{
-		Bucket:             in.Bucket,
+	obj := store.Object{
 		Key:                in.Key,
-		Size:               sizeOf(chunks),
+		Size:               size,
 		ETag:               etag,
 		ContentType:        in.ContentType,
 		ContentDisposition: in.ContentDisposition,
@@ -106,19 +127,17 @@ func (s *Service) Put(ctx context.Context, in Input) (Result, error) {
 	if in.SHA256 != nil || in.ComputeSHA256 {
 		obj.ChecksumSHA256 = base64.StdEncoding.EncodeToString(shaSum)
 	}
-	garbage, err := s.Meta.CommitPut(ctx, obj, chunks, meta.Precondition{
+	pubErr := s.Store.Publish(in.Bucket, in.Key, scratchPath, obj, store.Precondition{
 		IfMatch:     in.IfMatch,
 		IfNoneMatch: in.IfNoneMatch,
 	})
-	if errors.Is(err, meta.ErrCondition) {
-		s.abort(ctx, fids(chunks))
-		return Result{}, ErrConflict
+	if pubErr != nil {
+		_ = os.Remove(scratchPath)
+		if errors.Is(pubErr, store.ErrCondition) {
+			return Result{}, ErrConflict
+		}
+		return Result{}, pubErr
 	}
-	if err != nil {
-		s.abort(ctx, fids(chunks))
-		return Result{}, err
-	}
-	s.deleteFids(ctx, garbage)
 	out := Result{ETag: `"` + etag + `"`}
 	if in.EchoChecksumSHA256 {
 		out.ChecksumSHA256 = obj.ChecksumSHA256
@@ -126,12 +145,12 @@ func (s *Service) Put(ctx context.Context, in Input) (Result, error) {
 	return out, nil
 }
 
-func (s *Service) precheck(ctx context.Context, in Input) error {
+func (s *Service) precheck(in Input) error {
 	if !in.IfNoneMatch && in.IfMatch == "" {
 		return nil
 	}
-	cur, err := s.Meta.GetObject(ctx, in.Bucket, in.Key)
-	if errors.Is(err, meta.ErrNotFound) {
+	cur, err := s.Store.Object(in.Bucket, in.Key)
+	if errors.Is(err, store.ErrNotFound) {
 		if in.IfMatch != "" {
 			return ErrPrecondition
 		}
@@ -149,15 +168,18 @@ func (s *Service) precheck(ctx context.Context, in Input) error {
 	return nil
 }
 
-func (s *Service) writeBody(ctx context.Context, in Input) ([]meta.Chunk, []byte, []byte, error) {
-	md := md5.New()
+// writeBody streams the request body into w while hashing it. It returns the
+// MD5 and, when one was requested, the SHA-256 of the whole body, plus the
+// byte count. Any precondition on the digests is checked here, before the
+// scratch file is renamed into place.
+func (s *Service) writeBody(w io.Writer, in Input) (md5Sum, shaSum []byte, size int64, err error) {
+	mdHash := md5.New()
 	var sha hash.Hash
 	if in.SHA256 != nil || in.ComputeSHA256 {
 		sha = sha256.New()
 	}
-	var chunks []meta.Chunk
+	buf := make([]byte, bodyBuffer)
 	var total int64
-	buf := make([]byte, s.ChunkSize)
 	for {
 		if in.HasLength && total == in.ContentLength {
 			break
@@ -169,118 +191,54 @@ func (s *Service) writeBody(ctx context.Context, in Input) ([]meta.Chunk, []byte
 				want = int(remain)
 			}
 		}
-		n, err := readChunk(in.Body, buf[:want])
+		n, readErr := readChunk(in.Body, buf[:want])
 		if n > 0 {
 			if total+int64(n) > config.MaxPutObjectBytes {
-				s.abort(ctx, fids(chunks))
-				return nil, nil, nil, ErrTooLarge
+				return nil, nil, 0, ErrTooLarge
 			}
 			part := buf[:n]
-			_, _ = md.Write(part)
+			_, _ = mdHash.Write(part)
 			if sha != nil {
 				_, _ = sha.Write(part)
 			}
-			ch, werr := s.putChunk(ctx, in.Bucket, total, part, len(chunks))
-			if werr != nil {
-				s.abort(ctx, fids(chunks))
-				return nil, nil, nil, werr
+			if _, werr := w.Write(part); werr != nil {
+				return nil, nil, 0, werr
 			}
-			chunks = append(chunks, ch)
 			total += int64(n)
 		}
-		if err == io.EOF {
+		if readErr == io.EOF {
 			break
 		}
-		if err != nil {
-			s.abort(ctx, fids(chunks))
-			if errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil, nil, nil, ErrIncomplete
+		if readErr != nil {
+			if errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return nil, nil, 0, ErrIncomplete
 			}
-			return nil, nil, nil, err
+			return nil, nil, 0, readErr
 		}
 		if n == 0 {
-			s.abort(ctx, fids(chunks))
-			return nil, nil, nil, io.ErrUnexpectedEOF
+			return nil, nil, 0, ErrIncomplete
 		}
 	}
 	if in.HasLength && total != in.ContentLength {
-		s.abort(ctx, fids(chunks))
-		return nil, nil, nil, ErrIncomplete
+		return nil, nil, 0, ErrIncomplete
 	}
-	sum := md.Sum(nil)
-	if in.ContentMD5 != nil && !bytesEqual(sum, in.ContentMD5) {
-		s.abort(ctx, fids(chunks))
-		return nil, nil, nil, ErrBadDigest
+	md5Sum = mdHash.Sum(nil)
+	if in.ContentMD5 != nil && !bytesEqual(md5Sum, in.ContentMD5) {
+		return nil, nil, 0, ErrBadDigest
 	}
-	var shaSum []byte
 	if sha != nil {
 		shaSum = sha.Sum(nil)
 		if in.SHA256 != nil && !bytesEqual(shaSum, in.SHA256) {
-			s.abort(ctx, fids(chunks))
-			return nil, nil, nil, ErrSHA256
+			return nil, nil, 0, ErrSHA256
 		}
 	}
-	return chunks, sum, shaSum, nil
+	return md5Sum, shaSum, total, nil
 }
 
-func (s *Service) putChunk(ctx context.Context, bucket string, offset int64, body []byte, index int) (meta.Chunk, error) {
-	assigned, err := s.Weed.Assign(ctx, bucket, int64(len(body)))
-	if err != nil {
-		return meta.Chunk{}, err
-	}
-	if err := s.Meta.InsertPending(ctx, assigned.Fid); err != nil {
-		_ = s.Weed.Delete(ctx, assigned.Fid)
-		return meta.Chunk{}, err
-	}
-	if err := s.Weed.Upload(ctx, assigned, body); err != nil {
-		s.abort(ctx, []string{assigned.Fid})
-		return meta.Chunk{}, err
-	}
-	return meta.Chunk{Index: index, Fid: assigned.Fid, Offset: offset, Size: int64(len(body))}, nil
-}
-
-func (s *Service) abort(ctx context.Context, fids []string) {
-	if len(fids) == 0 {
-		return
-	}
-	s.deleteFids(ctx, fids)
-	_ = s.Meta.DeletePending(ctx, fids)
-}
-
-func (s *Service) deleteFids(ctx context.Context, ids []string) {
-	if len(ids) == 0 {
-		return
-	}
-	ctx = context.WithoutCancel(ctx)
-	var failed []string
-	fids := ids
-	for _, fid := range ids {
-		dctx, cancel := weed.DeleteTimeout(ctx)
-		err := s.Weed.Delete(dctx, fid)
-		cancel()
-		if err != nil {
-			failed = append(failed, fid)
-		}
-	}
-	if len(failed) > 0 {
-		_ = s.Meta.RecordGarbage(context.WithoutCancel(ctx), failed)
-		return
-	}
-	_ = s.Meta.ForgetGarbage(context.WithoutCancel(ctx), fids)
-}
-
-// Sweep deletes needles left behind by a crashed upload or a failed volume DELETE.
-// It claims each file id before the volume DELETE. A commit that still holds the
-// pending row publishes that file id, and this pass leaves its bytes alone.
-func (s *Service) Sweep(ctx context.Context, pendingTTL time.Duration) error {
-	if pendingTTL <= 0 {
-		pendingTTL = config.DefaultPendingTTL
-	}
-	return s.Meta.Reap(ctx, time.Now().Add(-pendingTTL), 100, func(fid string) error {
-		dctx, cancel := weed.DeleteTimeout(context.WithoutCancel(ctx))
-		defer cancel()
-		return s.Weed.Delete(dctx, fid)
-	})
+// Sweep deletes scratch files and blobs that no record names, older than the
+// orphan TTL. See store.Sweep.
+func (s *Service) Sweep(ttl time.Duration) error {
+	return s.Store.Sweep(ttl, time.Now())
 }
 
 func readChunk(r io.Reader, dst []byte) (int, error) {
@@ -293,22 +251,6 @@ func readChunk(r io.Reader, dst []byte) (int, error) {
 		}
 	}
 	return n, nil
-}
-
-func fids(chunks []meta.Chunk) []string {
-	out := make([]string, len(chunks))
-	for i, ch := range chunks {
-		out[i] = ch.Fid
-	}
-	return out
-}
-
-func sizeOf(chunks []meta.Chunk) int64 {
-	var n int64
-	for _, ch := range chunks {
-		n += ch.Size
-	}
-	return n
 }
 
 func bytesEqual(a, b []byte) bool {

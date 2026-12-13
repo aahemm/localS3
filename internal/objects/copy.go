@@ -1,14 +1,11 @@
 package objects
 
 import (
-	"context"
 	"encoding/base64"
 	"errors"
-	"io"
 	"time"
 
-	"github.com/aahemm/SoloS3/internal/meta"
-	"github.com/aahemm/SoloS3/internal/weed"
+	"github.com/aahemm/localS3/internal/store"
 )
 
 var ErrSameObject = errors.New("copy onto itself")
@@ -53,20 +50,18 @@ type CopyResult struct {
 	ChecksumSHA256 string
 }
 
-// Copy reads the source needles and writes new ones for the destination.
-// Two keys never share a file id, so deleting one cannot remove the other.
-func (s *Service) Copy(ctx context.Context, in CopyInput) (CopyResult, error) {
-	ok, err := s.Meta.BucketExists(ctx, in.SourceBucket)
+// Copy reads the source object's bytes from the local store and stores them
+// as a new version of the destination. The destination gets its own blob, so
+// the two keys never share a file; deleting or overwriting one cannot change
+// what a reader of the other sees. The source handle is opened under the
+// source bucket's lock and stays valid while Put runs, because publishing
+// never deletes a blob.
+func (s *Service) Copy(in CopyInput) (CopyResult, error) {
+	src, body, err := s.Store.OpenObject(in.SourceBucket, in.SourceKey)
 	if err != nil {
 		return CopyResult{}, err
 	}
-	if !ok {
-		return CopyResult{}, meta.ErrNoSuchBucket
-	}
-	src, err := s.Meta.GetObject(ctx, in.SourceBucket, in.SourceKey)
-	if err != nil {
-		return CopyResult{}, err
-	}
+	defer body.Close()
 	if err := sourcePreconditions(src, in); err != nil {
 		return CopyResult{}, err
 	}
@@ -87,10 +82,6 @@ func (s *Service) Copy(ctx context.Context, in CopyInput) (CopyResult, error) {
 	if !in.ReplaceTags {
 		in.Tags = src.Tags
 	}
-	chunks, err := s.Meta.Chunks(ctx, in.SourceBucket, in.SourceKey)
-	if err != nil {
-		return CopyResult{}, err
-	}
 	sha := in.ObjectSHA256
 	if sha == nil && src.ChecksumSHA256 != "" && !in.ComputeSHA256 {
 		sum, decErr := base64.StdEncoding.DecodeString(src.ChecksumSHA256)
@@ -98,10 +89,10 @@ func (s *Service) Copy(ctx context.Context, in CopyInput) (CopyResult, error) {
 			sha = sum
 		}
 	}
-	stored, err := s.Put(ctx, Input{
+	stored, err := s.Put(Input{
 		Bucket:             in.Bucket,
 		Key:                in.Key,
-		Body:               &needleReader{ctx: ctx, weed: s.Weed, chunks: chunks},
+		Body:               body,
 		ContentLength:      src.Size,
 		HasLength:          true,
 		ContentType:        in.ContentType,
@@ -123,7 +114,7 @@ func (s *Service) Copy(ctx context.Context, in CopyInput) (CopyResult, error) {
 	if err != nil {
 		return CopyResult{}, err
 	}
-	got, err := s.Meta.GetObject(ctx, in.Bucket, in.Key)
+	got, err := s.Store.Object(in.Bucket, in.Key)
 	if err != nil {
 		return CopyResult{ETag: stored.ETag, LastModified: time.Now().UTC(), ChecksumSHA256: stored.ChecksumSHA256}, nil
 	}
@@ -134,7 +125,7 @@ func (s *Service) Copy(ctx context.Context, in CopyInput) (CopyResult, error) {
 	}, nil
 }
 
-func sourcePreconditions(src meta.Object, in CopyInput) error {
+func sourcePreconditions(src store.Object, in CopyInput) error {
 	if in.SourceIfMatch != "" && src.ETag != in.SourceIfMatch {
 		return ErrPrecondition
 	}
@@ -149,38 +140,4 @@ func sourcePreconditions(src meta.Object, in CopyInput) error {
 		return ErrPrecondition
 	}
 	return nil
-}
-
-type needleReader struct {
-	ctx    context.Context
-	weed   *weed.Client
-	chunks []meta.Chunk
-	idx    int
-	buf    []byte
-	off    int
-}
-
-func (r *needleReader) Read(p []byte) (int, error) {
-	if r.off >= len(r.buf) {
-		if r.idx >= len(r.chunks) {
-			return 0, io.EOF
-		}
-		ch := r.chunks[r.idx]
-		r.idx++
-		body, err := r.weed.Download(r.ctx, ch.Fid)
-		if err != nil {
-			return 0, err
-		}
-		if int64(len(body)) != ch.Size {
-			return 0, errors.New("needle size does not match metadata")
-		}
-		r.buf = body
-		r.off = 0
-		if ch.Size == 0 {
-			return r.Read(p)
-		}
-	}
-	n := copy(p, r.buf[r.off:])
-	r.off += n
-	return n, nil
 }

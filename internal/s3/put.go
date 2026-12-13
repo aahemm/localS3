@@ -11,9 +11,9 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/aahemm/SoloS3/internal/meta"
-	"github.com/aahemm/SoloS3/internal/objects"
-	"github.com/aahemm/SoloS3/internal/sigv4"
+	"github.com/aahemm/localS3/internal/objects"
+	"github.com/aahemm/localS3/internal/sigv4"
+	"github.com/aahemm/localS3/internal/store"
 )
 
 func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, bucket, key, requestID string) {
@@ -31,7 +31,7 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, bucket, key,
 		writeError(w, requestID, resource, err)
 		return
 	}
-	result, putErr := h.Objects.Put(r.Context(), in)
+	result, putErr := h.Objects.Put(in)
 	if putErr != nil {
 		mapped := mapPutError(putErr)
 		if mapped.Status >= 500 {
@@ -336,7 +336,7 @@ func decodeSHA256(v string) ([]byte, error) {
 
 func mapPutError(err error) *apiError {
 	switch {
-	case errors.Is(err, meta.ErrNoSuchBucket):
+	case errors.Is(err, store.ErrNoSuchBucket):
 		return fail(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist.")
 	case errors.Is(err, objects.ErrPrecondition):
 		return fail(http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.")

@@ -9,11 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aahemm/SoloS3/internal/objects"
-	"github.com/aahemm/SoloS3/internal/sigv4"
+	"github.com/aahemm/localS3/internal/objects"
+	"github.com/aahemm/localS3/internal/sigv4"
 )
 
-// Handler serves path-style S3. CreateBucket, PutObject, and CopyObject are implemented.
+// Handler serves path-style S3. CreateBucket, PutObject, CopyObject, and
+// GetObject are implemented.
 type Handler struct {
 	Objects *objects.Service
 	Keys    sigv4.Keys
@@ -24,11 +25,11 @@ type Handler struct {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestID := newRequestID()
-	w.Header().Set("Server", "SoloS3")
+	w.Header().Set("Server", "LocalS3")
 	w.Header().Set("x-amz-request-id", requestID)
 	w.Header().Set("x-amz-id-2", requestID)
 
-	if r.URL.Path == "/_solo/healthz" {
+	if r.URL.Path == "/_local/healthz" {
 		h.health(w, r)
 		return
 	}
@@ -39,25 +40,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, requestID, resource, fail(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist."))
 		return
 	}
-	if r.Method != http.MethodPut {
-		writeError(w, requestID, resource, fail(http.StatusNotImplemented, "NotImplemented", "This server currently implements CreateBucket, PutObject, and CopyObject."))
-		return
-	}
-	if key == "" {
+	switch {
+	case r.Method == http.MethodPut && key == "":
 		h.createBucket(w, r, bucket, requestID)
-		return
+	case r.Method == http.MethodPut:
+		h.putObject(w, r, bucket, key, requestID)
+	case r.Method == http.MethodGet && key != "":
+		h.getObject(w, r, bucket, key, requestID)
+	default:
+		writeError(w, requestID, resource, fail(http.StatusNotImplemented, "NotImplemented", "This server currently implements CreateBucket, PutObject, CopyObject, and GetObject."))
 	}
-	h.putObject(w, r, bucket, key, requestID)
 }
 
 func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	if err := h.Objects.Meta.Ping(ctx); err != nil {
-		http.Error(w, "database", http.StatusServiceUnavailable)
-		return
-	}
-	if err := h.Objects.Weed.Ping(ctx); err != nil {
-		http.Error(w, "weed", http.StatusServiceUnavailable)
+	if err := h.Objects.Store.Ping(); err != nil {
+		http.Error(w, "storage", http.StatusServiceUnavailable)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

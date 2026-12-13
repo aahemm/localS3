@@ -2,34 +2,24 @@ package objects
 
 import (
 	"bytes"
-	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
-	"github.com/aahemm/SoloS3/internal/meta"
-	"github.com/aahemm/SoloS3/internal/testutil"
-	"github.com/aahemm/SoloS3/internal/weed"
+	"github.com/aahemm/localS3/internal/store"
 )
 
-func testService(t *testing.T, chunk int) (*Service, *weed.Fake, *meta.Store) {
+func testService(t *testing.T) (*Service, *store.Store) {
 	t.Helper()
-	db, err := meta.Open(context.Background(), testutil.DSN(t, "solos3_objects"))
+	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(db.Close)
-	if err := db.Reset(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	fake := weed.NewFake()
-	t.Cleanup(fake.Close)
-	svc := &Service{Meta: db, Weed: weed.New(fake.Master.URL, "000", false), ChunkSize: chunk}
-	return svc, fake, db
+	return &Service{Store: st}, st
 }
 
 func md5Sum(b []byte) []byte {
@@ -37,17 +27,50 @@ func md5Sum(b []byte) []byte {
 	return sum[:]
 }
 
-func TestPutChunksAndBadDigest(t *testing.T) {
-	svc, fake, db := testService(t, 4)
-	ctx := context.Background()
-	if err := db.CreateBucket(ctx, "photos"); err != nil {
+func putBody(svc *Service, bucket, key string, body []byte, mutate func(*Input)) error {
+	in := Input{
+		Bucket: bucket, Key: key, Body: bytes.NewReader(body),
+		ContentLength: int64(len(body)), HasLength: true,
+		ContentType: "application/octet-stream", StorageClass: "STANDARD",
+	}
+	if mutate != nil {
+		mutate(&in)
+	}
+	_, err := svc.Put(in)
+	return err
+}
+
+func readAllFile(f *os.File) ([]byte, error) {
+	if _, err := f.Seek(0, 0); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(f); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func scratchFiles(t *testing.T, st *store.Store, bucket string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(st.Root, "buckets", bucket, "objects", ".tmp-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matches
+}
+
+func TestPutStoresObject(t *testing.T) {
+	svc, st := testService(t)
+	if err := st.CreateBucket("photos"); err != nil {
 		t.Fatal(err)
 	}
 	body := []byte("0123456789")
-	out, err := svc.Put(ctx, Input{
+	out, err := svc.Put(Input{
 		Bucket: "photos", Key: "a.bin", Body: bytes.NewReader(body),
 		ContentLength: int64(len(body)), HasLength: true,
-		ContentType: "application/octet-stream", StorageClass: "STANDARD",
+		ContentType: "text/plain", StorageClass: "STANDARD",
+		UserMetadata: map[string]string{"Author": "ada"}, Tags: map[string]string{"color": "blue"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -55,147 +78,219 @@ func TestPutChunksAndBadDigest(t *testing.T) {
 	if out.ETag != `"`+hex.EncodeToString(md5Sum(body))+`"` {
 		t.Fatalf("etag %s", out.ETag)
 	}
-	assigns, uploads, _ := fake.Counts()
-	if assigns != 3 || uploads != 3 {
-		t.Fatalf("assign=%d upload=%d", assigns, uploads)
+	obj, err := st.Object("photos", "a.bin")
+	if err != nil {
+		t.Fatal(err)
 	}
-	obj, err := db.GetObject(ctx, "photos", "a.bin")
-	if err != nil || obj.Size != 10 {
-		t.Fatalf("object %+v err=%v", obj, err)
+	if obj.Size != 10 || obj.ContentType != "text/plain" || obj.UserMetadata["Author"] != "ada" || obj.Tags["color"] != "blue" {
+		t.Fatalf("object %+v", obj)
 	}
+	// Drain through the read path: OpenObject returns (record, bytes, error).
+	_, f, err := st.OpenObject("photos", "a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := readAllFile(f)
+	if err != nil || string(got) != "0123456789" {
+		t.Fatalf("bytes %q err %v", got, err)
+	}
+	if len(scratchFiles(t, st, "photos")) != 0 {
+		t.Fatal("scratch file left behind")
+	}
+}
 
-	_, err = svc.Put(ctx, Input{
-		Bucket: "photos", Key: "a.bin", Body: bytes.NewReader(body),
-		ContentLength: int64(len(body)), HasLength: true,
-		ContentType: "application/octet-stream", StorageClass: "STANDARD",
-		ContentMD5: []byte("not-the-md5!!!!"),
+func TestPutBadDigestLeavesObjectUnchanged(t *testing.T) {
+	svc, st := testService(t)
+	if err := st.CreateBucket("photos"); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("hello")
+	if err := putBody(svc, "photos", "a.bin", body, nil); err != nil {
+		t.Fatal(err)
+	}
+	err := putBody(svc, "photos", "a.bin", []byte("nope"), func(in *Input) {
+		in.ContentMD5 = []byte("not-the-md5!!!!")
 	})
-	if err != ErrBadDigest {
+	if !errors.Is(err, ErrBadDigest) {
 		t.Fatalf("err = %v", err)
 	}
-	obj, err = db.GetObject(ctx, "photos", "a.bin")
+	obj, err := st.Object("photos", "a.bin")
 	if err != nil || obj.ETag != hex.EncodeToString(md5Sum(body)) {
 		t.Fatalf("object changed: %+v err=%v", obj, err)
 	}
+	if len(scratchFiles(t, st, "photos")) != 0 {
+		t.Fatal("failed upload left its scratch file")
+	}
 }
 
-func TestSweepKeepsPublishedNeedle(t *testing.T) {
-	svc, fake, db := testService(t, 8)
-	ctx := context.Background()
-	if err := db.CreateBucket(ctx, "photos"); err != nil {
+func TestPutPreconditions(t *testing.T) {
+	svc, st := testService(t)
+	if err := st.CreateBucket("photos"); err != nil {
 		t.Fatal(err)
 	}
 	body := []byte("hello")
-	if _, err := svc.Put(ctx, Input{
-		Bucket: "photos", Key: "a.bin", Body: bytes.NewReader(body),
-		ContentLength: int64(len(body)), HasLength: true,
+	if err := putBody(svc, "photos", "a.bin", body, nil); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := st.Object("photos", "a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := putBody(svc, "photos", "a.bin", body, func(in *Input) { in.IfNoneMatch = true }); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("if-none-match err = %v", err)
+	}
+	if err := putBody(svc, "photos", "a.bin", body, func(in *Input) { in.IfMatch = "wrong" }); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("if-match err = %v", err)
+	}
+	if err := putBody(svc, "photos", "a.bin", body, func(in *Input) { in.IfMatch = obj.ETag }); err != nil {
+		t.Fatalf("matching if-match err = %v", err)
+	}
+}
+
+func TestPutTooLargeAndIncomplete(t *testing.T) {
+	svc, st := testService(t)
+	if err := st.CreateBucket("photos"); err != nil {
+		t.Fatal(err)
+	}
+	// A declared Content-Length over the maximum is refused before the body
+	// is read.
+	big := Input{
+		Bucket: "photos", Key: "big.bin", Body: bytes.NewReader([]byte("x")),
+		ContentLength: int64(6) << 30, HasLength: true,
 		ContentType: "application/octet-stream", StorageClass: "STANDARD",
+	}
+	if _, err := svc.Put(big); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("large err = %v", err)
+	}
+	// Declared length longer than the body.
+	short := Input{
+		Bucket: "photos", Key: "short.bin", Body: bytes.NewReader([]byte("abc")),
+		ContentLength: 10, HasLength: true,
+		ContentType: "application/octet-stream", StorageClass: "STANDARD",
+	}
+	if _, err := svc.Put(short); !errors.Is(err, ErrIncomplete) {
+		t.Fatalf("short err = %v", err)
+	}
+	if _, err := st.Object("photos", "short.bin"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("short body published: %v", err)
+	}
+}
+
+func TestGetConditionals(t *testing.T) {
+	svc, st := testService(t)
+	if err := st.CreateBucket("photos"); err != nil {
+		t.Fatal(err)
+	}
+	if err := putBody(svc, "photos", "a.bin", []byte("hello"), nil); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := st.Object("photos", "a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.Get(GetInput{Bucket: "photos", Key: "a.bin", IfNoneMatch: []string{obj.ETag}}); !errors.Is(err, ErrNotModified) {
+		t.Fatalf("if-none-match err = %v", err)
+	}
+	// A list matches when any entry names the current ETag. The `*` and
+	// quote-stripping behavior of the header lives in the HTTP layer.
+	if _, err := svc.Get(GetInput{Bucket: "photos", Key: "a.bin", IfNoneMatch: []string{"other", obj.ETag}}); !errors.Is(err, ErrNotModified) {
+		t.Fatalf("if-none-match list err = %v", err)
+	}
+	if _, err := svc.Get(GetInput{Bucket: "photos", Key: "a.bin", IfMatch: []string{"wrong"}}); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("if-match err = %v", err)
+	}
+	future := time.Now().Add(time.Hour)
+	if _, err := svc.Get(GetInput{Bucket: "photos", Key: "a.bin", IfModifiedSince: future, HasModifiedSince: true}); !errors.Is(err, ErrNotModified) {
+		t.Fatalf("if-modified-since err = %v", err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if _, err := svc.Get(GetInput{Bucket: "photos", Key: "a.bin", IfUnmodifiedSince: past, HasUnmodifiedSince: true}); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("if-unmodified-since err = %v", err)
+	}
+	// If-Match passing makes If-Unmodified-Since moot: If-Unmodified-Since is
+	// skipped entirely when If-Match is present.
+	res, err := svc.Get(GetInput{
+		Bucket: "photos", Key: "a.bin", IfMatch: []string{obj.ETag},
+		IfUnmodifiedSince: past, HasUnmodifiedSince: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if _, err := svc.Get(GetInput{Bucket: "missing", Key: "a.bin"}); !errors.Is(err, store.ErrNoSuchBucket) {
+		t.Fatalf("missing bucket err = %v", err)
+	}
+	if _, err := svc.Get(GetInput{Bucket: "photos", Key: "nope"}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing key err = %v", err)
+	}
+}
+
+func TestCopyStoresNewBytes(t *testing.T) {
+	svc, st := testService(t)
+	if err := st.CreateBucket("photos"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateBucket("album"); err != nil {
+		t.Fatal(err)
+	}
+	if err := putBody(svc, "photos", "hello.txt", []byte("hello"), func(in *Input) {
+		in.ContentType = "text/plain"
+		in.UserMetadata = map[string]string{"Author": "ada"}
+		in.Tags = map[string]string{"color": "blue"}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	chunks, err := db.Chunks(ctx, "photos", "a.bin")
-	if err != nil || len(chunks) != 1 {
-		t.Fatalf("chunks %+v err %v", chunks, err)
-	}
-	fid := chunks[0].Fid
-	if err := db.RecordGarbage(ctx, []string{fid}); err != nil {
+	src, err := st.Object("photos", "hello.txt")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Sweep(ctx, time.Nanosecond); err != nil {
-		t.Fatal(err)
-	}
-	got, ok := fake.Blob(fid)
-	if !ok || string(got) != "hello" {
-		t.Fatalf("published needle %q found %v", got, ok)
-	}
-	left, err := db.Garbage(ctx, 10)
-	if err != nil || len(left) != 0 {
-		t.Fatalf("garbage %v err %v", left, err)
-	}
-}
 
-func TestSweepThenCommitDoesNotPublish(t *testing.T) {
-	svc, fake, db := testService(t, 8)
-	ctx := context.Background()
-	if err := db.CreateBucket(ctx, "photos"); err != nil {
-		t.Fatal(err)
-	}
-	body := []byte("hello")
-	assigned, err := svc.Weed.Assign(ctx, "photos", int64(len(body)))
+	out, err := svc.Copy(CopyInput{
+		Bucket: "album", Key: "hello.txt", SourceBucket: "photos", SourceKey: "hello.txt",
+		ContentType: "application/ignored",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.InsertPending(ctx, assigned.Fid); err != nil {
+	if out.ETag != `"`+src.ETag+`"` {
+		t.Fatalf("copy etag %s", out.ETag)
+	}
+	kept, err := st.Object("album", "hello.txt")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Weed.Upload(ctx, assigned, body); err != nil {
+	if kept.ContentType != "text/plain" || kept.UserMetadata["Author"] != "ada" || kept.Tags["color"] != "blue" {
+		t.Fatalf("copy kept request headers: %+v", kept)
+	}
+	if kept.File == src.File {
+		t.Fatal("copy reused the source blob")
+	}
+	// Overwriting the destination must not touch what a reader of the
+	// source sees.
+	if err := putBody(svc, "album", "hello.txt", []byte("changed"), nil); err != nil {
 		t.Fatal(err)
 	}
-	agePending(t, assigned.Fid)
-	if err := svc.Sweep(ctx, time.Hour); err != nil {
+	_, f, err := st.OpenObject("photos", "hello.txt")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := fake.Blob(assigned.Fid); ok {
-		t.Fatal("sweeper left the needle")
+	defer f.Close()
+	got, err := readAllFile(f)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("source bytes after dest overwrite: %q err %v", got, err)
 	}
-	_, err = db.CommitPut(ctx, meta.Object{
-		Bucket: "photos", Key: "late.bin", Size: int64(len(body)), ETag: "x",
-		ContentType: "text/plain", StorageClass: "STANDARD",
-	}, []meta.Chunk{{Index: 0, Fid: assigned.Fid, Offset: 0, Size: int64(len(body))}}, meta.Precondition{})
-	if !errors.Is(err, meta.ErrPendingLost) {
-		t.Fatalf("err = %v", err)
-	}
-	if _, err := db.GetObject(ctx, "photos", "late.bin"); !errors.Is(err, meta.ErrNotFound) {
-		t.Fatalf("published swept needle: %v", err)
-	}
-}
 
-func TestCommitBeforeSweepKeepsNeedle(t *testing.T) {
-	svc, fake, db := testService(t, 8)
-	ctx := context.Background()
-	if err := db.CreateBucket(ctx, "photos"); err != nil {
-		t.Fatal(err)
+	if _, err := svc.Copy(CopyInput{
+		Bucket: "photos", Key: "hello.txt", SourceBucket: "photos", SourceKey: "hello.txt",
+	}); !errors.Is(err, ErrSameObject) {
+		t.Fatalf("self copy err = %v", err)
 	}
-	body := []byte("hello")
-	assigned, err := svc.Weed.Assign(ctx, "photos", int64(len(body)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertPending(ctx, assigned.Fid); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Weed.Upload(ctx, assigned, body); err != nil {
-		t.Fatal(err)
-	}
-	agePending(t, assigned.Fid)
-	if _, err := db.CommitPut(ctx, meta.Object{
-		Bucket: "photos", Key: "kept.bin", Size: int64(len(body)), ETag: "x",
-		ContentType: "text/plain", StorageClass: "STANDARD",
-	}, []meta.Chunk{{Index: 0, Fid: assigned.Fid, Offset: 0, Size: int64(len(body))}}, meta.Precondition{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Sweep(ctx, time.Nanosecond); err != nil {
-		t.Fatal(err)
-	}
-	got, ok := fake.Blob(assigned.Fid)
-	if !ok || string(got) != "hello" {
-		t.Fatalf("committed needle %q found %v", got, ok)
-	}
-}
-
-func agePending(t *testing.T, fid string) {
-	t.Helper()
-	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, testutil.DSN(t, "solos3_objects"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(ctx)
-	tag, err := conn.Exec(ctx, `UPDATE pending_blobs SET created_at = now() - interval '48 hours' WHERE fid = $1`, fid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tag.RowsAffected() != 1 {
-		t.Fatalf("aged %d rows", tag.RowsAffected())
+	if _, err := svc.Copy(CopyInput{
+		Bucket: "photos", Key: "x.txt", SourceBucket: "photos", SourceKey: "missing.txt",
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing source err = %v", err)
 	}
 }

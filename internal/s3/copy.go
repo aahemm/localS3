@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aahemm/SoloS3/internal/meta"
-	"github.com/aahemm/SoloS3/internal/objects"
+	"github.com/aahemm/localS3/internal/objects"
+	"github.com/aahemm/localS3/internal/store"
 )
 
 func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key, requestID string) {
@@ -23,7 +23,7 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 		writeError(w, requestID, resource, err)
 		return
 	}
-	exists, dbErr := h.Objects.Meta.BucketExists(r.Context(), bucket)
+	exists, dbErr := h.Objects.Store.BucketExists(bucket)
 	if dbErr != nil {
 		slog.Error("copy object", "err", dbErr, "request_id", requestID, "resource", resource)
 		writeError(w, requestID, resource, fail(http.StatusInternalServerError, "InternalError", "We encountered an internal error. Please try again."))
@@ -33,14 +33,14 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 		writeError(w, requestID, resource, fail(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist."))
 		return
 	}
-	result, copyErr := h.Objects.Copy(r.Context(), in)
+	result, copyErr := h.Objects.Copy(in)
 	if copyErr != nil {
 		mapped := mapCopyError(copyErr)
 		target := resource
 		switch {
-		case errors.Is(copyErr, meta.ErrNotFound):
+		case errors.Is(copyErr, store.ErrNotFound):
 			target = srcResource
-		case errors.Is(copyErr, meta.ErrNoSuchBucket):
+		case errors.Is(copyErr, store.ErrNoSuchBucket):
 			target = "/" + in.SourceBucket
 		}
 		if mapped.Status >= 500 {
@@ -312,7 +312,7 @@ func mapCopyError(err error) *apiError {
 	switch {
 	case errors.Is(err, objects.ErrSameObject):
 		return fail(http.StatusBadRequest, "InvalidRequest", "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata.")
-	case errors.Is(err, meta.ErrNotFound):
+	case errors.Is(err, store.ErrNotFound):
 		return fail(http.StatusNotFound, "NoSuchKey", "The specified key does not exist.")
 	default:
 		return mapPutError(err)

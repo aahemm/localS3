@@ -12,8 +12,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/aahemm/SoloS3/internal/meta"
-	"github.com/aahemm/SoloS3/internal/sigv4"
+	"github.com/aahemm/localS3/internal/sigv4"
+	"github.com/aahemm/localS3/internal/store"
 )
 
 // bucketName matches general-purpose bucket rules: 3–63 characters of
@@ -31,8 +31,8 @@ func (h *Handler) createBucket(w http.ResponseWriter, r *http.Request, bucket, r
 		writeError(w, requestID, resource, err)
 		return
 	}
-	if err := h.Objects.Meta.CreateBucket(r.Context(), bucket); err != nil {
-		if errors.Is(err, meta.ErrBucketExists) {
+	if err := h.Objects.Store.CreateBucket(bucket); err != nil {
+		if errors.Is(err, store.ErrBucketExists) {
 			writeError(w, requestID, resource, fail(http.StatusConflict, "BucketAlreadyOwnedByYou", "Your previous request to create the named bucket succeeded and you already own it."))
 			return
 		}
